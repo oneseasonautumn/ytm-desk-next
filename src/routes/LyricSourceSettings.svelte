@@ -26,7 +26,9 @@
     settings: NowWidgetSettings;
   };
 
+  type OverlayStatus = {config: OverlayCfg; editing: boolean; gpuiAvailable: boolean; gpuiFallback: boolean};
   type OverlayCfg = {
+    gpui: boolean;
     enabled: boolean;
     fontSize: number;
     opacity: number;
@@ -62,7 +64,10 @@
     translate?: Translate;
   } = $props();
 
+  let gpuiAvailable = $state(false);
+  let gpuiFallback = $state(false);
   let overlayCfg = $state<OverlayCfg>({
+    gpui: false,
     enabled: false,
     fontSize: 32,
     opacity: 100,
@@ -131,9 +136,11 @@
 
   onMount(() => {
     if (!isTauri()) return;
-    void invoke<{ config: OverlayCfg; editing: boolean }>('overlay_config')
+    void invoke<OverlayStatus>('overlay_config')
       .then(s => {
         if (s?.config) overlayCfg = s.config;
+        gpuiAvailable = !!s?.gpuiAvailable;
+        gpuiFallback = !!s?.gpuiFallback;
         overlayEditing = !!s?.editing;
       })
       .catch(() => {});
@@ -154,7 +161,9 @@
       .catch(() => {});
     let unlistenOverlay: (() => void) | undefined;
     let unlistenWidget: (() => void) | undefined;
-    void listen<{ config: OverlayCfg; editing: boolean }>('overlay-state-changed', e => {
+    void listen<OverlayStatus>('overlay-state-changed', e => {
+      gpuiFallback = !!e.payload.gpuiFallback;
+      gpuiAvailable = !!e.payload.gpuiAvailable;
       if (e.payload?.config) overlayCfg = e.payload.config;
       if (typeof e.payload?.editing === 'boolean') overlayEditing = e.payload.editing;
     }).then(fn => {
@@ -473,6 +482,17 @@
     onchange={e => void saveOverlay({ enabled: e.currentTarget.checked })}
   />
 </label>
+
+{#if gpuiAvailable}
+  <label class="setting-row">
+    <span>
+      <strong>{t('GPUI 悬浮歌词（预览）')}</strong>
+      <small>{t(gpuiFallback && overlayCfg.gpui ? 'GPUI 未能启动，已切回 WebView2。关闭再开启可重试。' : '锁定后使用 GPUI 显示歌词，调整时使用原有面板。')}</small>
+    </span>
+    <input type="checkbox" role="switch" checked={overlayCfg.gpui}
+      onchange={e => void saveOverlay({ gpui: e.currentTarget.checked })} />
+  </label>
+{/if}
 
 <div class="setting-row">
   <span>

@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 
 export type TimedWord = { text: string; start: number; end: number };
 export type LyricLine = { time: number; text: string; translation?: string; romanization?: string; words?: TimedWord[]; romanizationWords?: TimedWord[]; background?: boolean; voice?: string };
@@ -96,7 +96,9 @@ type Preferences = { source?: string; offset?: number };
 const cacheKey = 'next-lyrics-cache';
 const preferenceKey = 'next-lyrics-preferences';
 const settingsKey = 'next-lyrics-settings';
-const pending = new Map<string, Promise<LyricVersion[]>>();
+type Progress = (rows: LyricVersion[]) => void;
+type Job = { task: Promise<LyricVersion[]>; rows: LyricVersion[]; watchers: Set<Progress>; forced: boolean };
+const pending = new Map<string, Job>();
 let cacheEpoch = 0;
 
 export function readLyricSettings(): LyricSettings {
@@ -169,7 +171,18 @@ export function lyricProvider(row: LyricVersion): string {
   return 'youtube_music_text';
 }
 
-export function sortLyrics(rows: LyricVersion[], settings: LyricSettings) {
+export function timelineValid(row: LyricVersion, duration: number) {
+  if (!row.synced) return true;
+  let latest = 0;
+  for (const {time} of row.lines) {
+    if (!Number.isFinite(time) || time < -2 || time + 5 < latest) return false;
+    latest = Math.max(latest, time);
+  }
+  return !(duration > 0 && latest > duration + Math.max(10, duration * 0.1));
+}
+
+export function sortLyrics(rows: LyricVersion[], settings: LyricSettings, duration = 0) {
+  const invalid = new Set(rows.filter(row => !timelineValid(row, duration)));
   const hasWords = (row: LyricVersion) => row.lines.some(line => line.words && line.words.length > 0);
   const rank = (row: LyricVersion) => {
     if (hasWords(row)) return 3; // Word/syllable
@@ -180,6 +193,7 @@ export function sortLyrics(rows: LyricVersion[], settings: LyricSettings) {
   return rows
     .filter(row => !settings.disabled.includes(lyricProvider(row)))
     .sort((a, b) => {
+      if (invalid.has(a) !== invalid.has(b)) return invalid.has(a) ? 1 : -1;
       const provA = lyricProvider(a);
       const provB = lyricProvider(b);
       const idxA = settings.order.indexOf(provA);
@@ -205,6 +219,69 @@ export function sortLyrics(rows: LyricVersion[], settings: LyricSettings) {
     });
 }
 
+const creditPrefixRe = /^(?:作[词詞曲]|填[词詞]|谱曲|譜曲|[词詞曲歌唄唱]|[编編]曲|演唱|原唱|翻唱|歌手|主唱|和[声聲]|伴唱|制作人?|製作人?|[监監]制|混音|母[带帶]|[录錄]音|[统統][筹籌]|企[划劃]|出品|[发發]行|吉他|[贝貝]斯|鼓手?|弦[乐樂]|[钢鋼]琴|[词詞]曲|翻[译譯]|校[对對]|[时時][间間][轴軸]|LRC制作|歌[词詞]制作|OP|SP|Lyrics?(?:\s+by)?|Composed(?:\s+by)?|Arranged(?:\s+by)?|Written(?:\s+by)?|Produced(?:\s+by)?|Vocals?|Music|Lyricist|Composer|Arranger|Mix(?:ing)?|Master(?:ing)?)\s*[:：]/i;
+const interludeWordRe = /^(?:[间間]奏中?|前奏|尾奏|[纯純]音[乐樂](?:[，,\s]*[请請]欣[赏賞])?|此歌曲[为為][没沒]有填[词詞]的[纯純]音[乐樂].*|伴奏|音[乐樂]|music|instrumental|interlude|intro|outro|solo|guitar\s+solo|piano\s+solo|break)$/i;
+const hasAlphaNumOrCjkRe = /[\p{L}\p{N}]/u;
+
+function normForMatch(s: string): string {
+  return s.toLowerCase().replace(/[\s\-–—·•'’"`()（）【】[\].,!?，。！？/\\]+/g, '');
+}
+
+export const INTERLUDE_MARK = '♪ ♪ ♪';
+
+/**
+ * Remove non-lyric LRC credit/metadata headers (e.g. "Title - Artist", "词：...", "曲：...")
+ * and normalize instrumental/interlude placeholder lines (e.g. "间奏", "...", blank lines)
+ * into a single clean music-note marker ("♪ ♪ ♪") without translation or romanization.
+ */
+export function cleanLyricLines(lines: LyricLine[], songTitle?: string, songArtist?: string): LyricLine[] {
+  if (!lines.length) return lines;
+  const titleNorm = songTitle ? normForMatch(songTitle) : '';
+  const artistNorm = songArtist ? normForMatch(songArtist) : '';
+
+  const out: LyricLine[] = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const raw = (line.text ?? '').trim();
+
+    const stripped = raw
+      .replace(/^[\s\[\]()【】（）<>《》♪♫♬🎵🎶~～\-–—·•.…*\/\\|]+/, '')
+      .replace(/[\s\[\]()【】（）<>《》♪♫♬🎵🎶~～\-–—·•.…*\/\\|]+$/, '')
+      .trim();
+
+    // 1. Interlude / instrumental / pure-symbol / blank timed line -> clean "♪ ♪ ♪" (deduped)
+    if (!raw || !stripped || !hasAlphaNumOrCjkRe.test(stripped) || interludeWordRe.test(stripped)) {
+      if (out.length > 0 && out[out.length - 1].text !== INTERLUDE_MARK) {
+        out.push({ time: line.time, text: INTERLUDE_MARK });
+      }
+      continue;
+    }
+
+    // 2. Explicit credit lines ("词：中村航", "曲：上松範康", "Lyrics by: ...", etc.) -> remove
+    if (creditPrefixRe.test(stripped)) continue;
+
+    // 3. Leading "Title - Artist" / "Artist - Title" header line in first 3 lines (t < 20s) -> remove
+    if (idx < 3 && (line.time <= 20 || !Number.isFinite(line.time))) {
+      const lineNorm = normForMatch(stripped);
+      if (titleNorm && artistNorm && lineNorm.includes(titleNorm) && lineNorm.includes(artistNorm) && lineNorm.length <= titleNorm.length + artistNorm.length + 12) {
+        continue;
+      }
+      if (titleNorm && lineNorm === titleNorm && /^.+\s[-–—]\s.+$/.test(stripped)) {
+        continue;
+      }
+    }
+
+    out.push(line);
+  }
+
+  // Drop trailing interlude marker if it sits at the very end
+  while (out.length > 1 && out[out.length - 1].text === INTERLUDE_MARK) {
+    out.pop();
+  }
+
+  return out.some(l => l.text !== INTERLUDE_MARK) ? out : lines;
+}
+
 function load<T>(key: string): Record<string, T> {
   try { return JSON.parse(localStorage.getItem(key) ?? '{}') ?? {}; }
   catch { return {}; }
@@ -222,6 +299,13 @@ export function cachedLyrics(id: string) { return load<Cached>(cacheKey)[id]; }
 export function lyricsCacheStats() {
   const content = localStorage.getItem(cacheKey);
   return {tracks: Object.keys(load<Cached>(cacheKey)).length, bytes: new TextEncoder().encode(content ?? '').length};
+}
+
+export function invalidateLyrics(id: string) {
+  const values = load<Cached>(cacheKey);
+  delete values[id];
+  try { localStorage.setItem(cacheKey, JSON.stringify(values)); } catch {}
+  for (const key of pending.keys()) if (key.startsWith(id + ':')) pending.delete(key);
 }
 
 export function clearLyricsCache() {
@@ -244,16 +328,42 @@ export function freshLyrics(entry: Cached | undefined, providers: string[]) {
   );
 }
 
-export function fetchLyrics(song: {id: string; title: string; detail: string; cover: string}, duration: number | null, providers: string[], forceRefresh = false) {
-  const key = `${song.id}:${providers.join(',')}:${forceRefresh ? '1' : '0'}`;
+export function mergeLyrics(batch: LyricVersion[], previous: LyricVersion[]) {
+  const ids = new Set(batch.map(row => row.id));
+  return [...batch, ...previous.filter(row => !ids.has(row.id))];
+}
+
+export function fetchLyrics(song: {id: string; title: string; detail: string; cover: string}, duration: number | null, providers: string[], forceRefresh = false, progress?: Progress) {
+  const key = song.id + ':' + [...providers].sort().join(',');
   const inflight = pending.get(key);
-  if (inflight) return inflight;
+  if (inflight && (!forceRefresh || inflight.forced)) {
+    if (progress) {
+      inflight.watchers.add(progress);
+      if (inflight.rows.length) progress(inflight.rows);
+    }
+    return inflight.task;
+  }
   const epoch = cacheEpoch;
-  const task = invoke<LyricVersion[]>('song_lyrics', {song, duration, providers, forceRefresh})
-    .then(rows => { if (epoch === cacheEpoch) saveLyrics(song.id, rows, providers); return rows; })
-    .finally(() => { if (pending.get(key) === task) pending.delete(key); });
-  pending.set(key, task);
-  return task;
+  const onProgress = new Channel<LyricVersion[]>();
+  const job: Job = {
+    rows: [], watchers: new Set(progress ? [progress] : []), forced: forceRefresh,
+    task: invoke<{versions: LyricVersion[]; cacheable: boolean}>('song_lyrics', {song, duration, providers, forceRefresh, onProgress})
+      .then(({versions: rows, cacheable}) => {
+        if (cacheable && epoch === cacheEpoch && pending.get(key) === job) saveLyrics(song.id, rows, providers);
+        return rows;
+      })
+      .finally(() => {
+        job.watchers.clear();
+        if (pending.get(key) === job) pending.delete(key);
+      }),
+  };
+  pending.set(key, job);
+  onProgress.onmessage = batch => {
+    if (pending.get(key) !== job || epoch !== cacheEpoch || !batch.length) return;
+    job.rows = mergeLyrics(batch, job.rows);
+    for (const notify of job.watchers) notify(job.rows);
+  };
+  return job.task;
 }
 
 export function prefetchLyrics(song: Parameters<typeof fetchLyrics>[0], providers: string[]) {

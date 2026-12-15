@@ -1,5 +1,5 @@
 #Requires -Version 5.1
-param([string]$ArchivePath)
+param([string]$ArchivePath, [switch]$GpuiPreview, [switch]$UseBuiltApp)
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -22,9 +22,17 @@ function Get-Sha256([string]$File) {
 
 function Expand-PortableArchive([string]$File) {
     $fileInfo = Get-Item -LiteralPath $File
-    $output = Join-Path $fileInfo.DirectoryName $fileInfo.BaseName
+    # WebView2 failed during creation in the development checkout on the test PC.
+    # Keep the archive in preview, but run the GPUI build outside the checkout.
+    $isPreview = $GpuiPreview -or $fileInfo.BaseName.StartsWith('YTM-Desk-Next-GPUI-Preview-')
+    $base = if ($isPreview) {
+        Join-Path $env:LOCALAPPDATA 'YTM Desk GPUI Preview'
+    } else {
+        Join-Path $fileInfo.DirectoryName $fileInfo.BaseName
+    }
+    $output = $base
     for ($suffix = 2; Test-Path -LiteralPath $output; $suffix++) {
-        $output = Join-Path $fileInfo.DirectoryName "$($fileInfo.BaseName)-$suffix"
+        $output = "$base-$suffix"
     }
     $null = New-Item -ItemType Directory -Path $output
     & $archiver x $fileInfo.FullName "-o$output" -bsp0 -bso0
@@ -32,8 +40,23 @@ function Expand-PortableArchive([string]$File) {
 
     $app = @(Get-ChildItem -LiteralPath $output -Recurse -File -Filter 'YTM Desk Next.exe')
     if ($app.Count -ne 1) { throw 'The extracted package must contain one YTM Desk Next.exe.' }
+    $exe = $app[0].FullName
+    if ($isPreview) {
+        $folder = $app[0].DirectoryName
+        if (!(Test-Path -LiteralPath (Join-Path $folder 'YtmLyricsGpui.exe') -PathType Leaf)) {
+            throw 'GPUI renderer is missing from the extracted preview.'
+        }
+        $exe = (Rename-Item -LiteralPath $exe -NewName 'ytm-desk-next.exe' -PassThru).FullName
+        $link = Join-Path $fileInfo.DirectoryName "$($fileInfo.BaseName).lnk"
+        if (!(Test-Path -LiteralPath $link)) {
+            $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+            $shortcut.TargetPath = $exe
+            $shortcut.WorkingDirectory = $folder
+            $shortcut.Save()
+        }
+    }
     Write-Host "Archive: $($fileInfo.FullName)"
-    Write-Host "Extracted executable: $($app[0].FullName)"
+    Write-Host "Extracted executable: $exe"
 }
 
 if ($ArchivePath) {
@@ -44,9 +67,19 @@ if ($ArchivePath) {
 Push-Location $root
 $stage = $null
 try {
-    & (Join-Path $PSScriptRoot 'Build-AudioHost.ps1')
-    & npm.cmd run tauri build -- --no-bundle
-    if ($LASTEXITCODE -ne 0) { throw 'Windows application build failed.' }
+    if (!$UseBuiltApp) {
+        & (Join-Path $PSScriptRoot 'Build-AudioHost.ps1')
+        & npm.cmd run tauri build -- --no-bundle
+        if ($LASTEXITCODE -ne 0) { throw 'Windows application build failed.' }
+    }
+    if ($GpuiPreview) {
+        $manifest = 'platform/gpui-overlay/Cargo.toml'
+        & cargo build --release --locked --manifest-path $manifest
+        if ($LASTEXITCODE -ne 0) { throw 'GPUI renderer build failed.' }
+        $gpuiMeta = & cargo metadata --format-version 1 --no-deps --manifest-path $manifest
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot locate GPUI build output.' }
+        $renderer = Join-Path ($gpuiMeta | ConvertFrom-Json).target_directory 'release/ytm-lyrics-gpui.exe'
+    }
     $metadata = & cargo metadata --format-version 1 --no-deps --manifest-path src-tauri/Cargo.toml
     if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the Rust build output.' }
     $target = ($metadata | ConvertFrom-Json).target_directory
@@ -77,6 +110,10 @@ try {
     $null = New-Item -ItemType Directory -Path $bundle -Force
     Copy-Item -LiteralPath (Join-Path $target 'release/ytm-desk-next.exe') -Destination (Join-Path $bundle 'YTM Desk Next.exe')
     Copy-Item -LiteralPath 'README.md' -Destination $bundle
+    if ($GpuiPreview) {
+        Copy-Item -LiteralPath $renderer -Destination (Join-Path $bundle 'YtmLyricsGpui.exe')
+        Copy-Item -LiteralPath 'platform/gpui-overlay/GPUI.md' -Destination $bundle
+    }
     foreach ($resource in @('tools','browser-sync','connect')) {
         Copy-Item -LiteralPath (Join-Path 'src-tauri' $resource) -Destination $bundle -Recurse
     }
@@ -91,10 +128,13 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'THIRD-PARTY-LIBMPV.txt') -Destination $bundle
 
     $null = New-Item -ItemType Directory -Path $preview -Force
-    $archive = Join-Path $preview "YTM-Desk-Next-Windows-x64-$id.7z"
+    $variant = if ($GpuiPreview) { "GPUI-Preview-" } else { "" }
+    $archive = Join-Path $preview "YTM-Desk-Next-${variant}Windows-x64-$id.7z"
     Push-Location $stage
     try {
-        & $archiver a -t7z -mx=7 -mmt=2 -bsp0 -bso0 $archive 'YTM Desk Next'
+        # Bound peak compressor memory for iterative builds alongside a running player.
+        $compression = if ($GpuiPreview) { @('-mx=5','-md=8m','-mmt=1') } else { @('-mx=7','-mmt=2') }
+        & $archiver a -t7z @compression -bsp0 -bso0 $archive 'YTM Desk Next'
         if ($LASTEXITCODE -ne 0) { throw 'Portable packaging failed.' }
     } finally { Pop-Location }
     Expand-PortableArchive $archive

@@ -1,3 +1,5 @@
+#[path = "connect_sync.rs"]
+pub(crate) mod connect_sync;
 use crate::{
     catalog::Song,
     discovery,
@@ -171,17 +173,15 @@ pub(crate) fn perform_electron_migration(app: &AppHandle, force: bool) -> Migrat
     }
 }
 
-pub(crate) fn save_disk_versions(app: &AppHandle, song: &Song, versions: &[Version]) {
-    if versions.is_empty() {
-        return;
-    }
-    let Some(dir) = cache_dir(app) else {
-        return;
-    };
+fn save_queried_versions(app: &AppHandle, song: &Song, versions: &[Version], providers: &[String], complete: bool) {
+    if versions.is_empty() { return; }
+    let Some(dir) = cache_dir(app) else { return; };
     let _ = fs::create_dir_all(&dir);
     let path = dir.join(format!("next_{}.json", video_hash(&song.id)));
     let payload = json!({
         "schema": 2,
+        "queried": providers,
+        "complete": complete,
         "videoId": song.id,
         "title": song.title,
         "detail": song.detail,
@@ -189,10 +189,10 @@ pub(crate) fn save_disk_versions(app: &AppHandle, song: &Song, versions: &[Versi
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
-        "versions": versions,
+        "versions": versions.iter().filter(|v|v.id!="mobile:cache").collect::<Vec<_>>(),
     });
     if let Ok(bytes) = serde_json::to_vec(&payload) {
-        let _ = crate::resume::write(&path, &bytes);
+        if crate::resume::write(&path, &bytes).is_ok() { connect_sync::changed(); }
     }
 }
 
@@ -201,10 +201,11 @@ pub(crate) fn load_disk_versions(app: &AppHandle, video_id: &str) -> Vec<Version
         return vec![];
     };
     let path = dir.join(format!("next_{}.json", video_hash(video_id)));
-    let Some(val) = read_json(&path, 8_000_000) else {
-        return vec![];
-    };
-    serde_json::from_value::<Vec<Version>>(val["versions"].clone()).unwrap_or_default()
+    let mut versions:Vec<Version>=read_json(&path,8_000_000)
+        .and_then(|v|serde_json::from_value(v["versions"].clone()).ok()).unwrap_or_default();
+    versions.retain(|v| v.id!="mobile:cache");
+    versions.extend(connect_sync::mobile(&dir,video_id));
+    versions
 }
 
 pub(crate) fn save_disk_enriched(
@@ -235,7 +236,7 @@ pub(crate) fn save_disk_enriched(
         "lines": lines,
     });
     if let Ok(bytes) = serde_json::to_vec(&payload) {
-        let _ = crate::resume::write(&path, &bytes);
+        if crate::resume::write(&path, &bytes).is_ok() { connect_sync::changed(); }
     }
 }
 
@@ -314,6 +315,8 @@ pub async fn migrate_electron_cache(app: AppHandle) -> Result<MigrationReport, S
 #[tauri::command]
 pub async fn clear_disk_lyrics_cache(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let mut writers = WRITERS.lock().map_err(|_| "缓存繁忙")?;
+        writers.clear();
         if let Some(dir) = cache_dir(&app) {
             if dir.exists() {
                 let _ = fs::remove_dir_all(&dir);
@@ -559,6 +562,76 @@ pub async fn delete_cached_lyric(
     .map_err(|e| e.to_string())?
 }
 
+static WRITERS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, uuid::Uuid>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[derive(Serialize)]
+pub struct LyricsFetch {
+    versions: Vec<Version>,
+    cacheable: bool,
+}
+
+// Only back off repeated slow empty responses. Normal misses and manual retries stay independent.
+#[derive(Default)]
+struct SourceHealth {
+    slow_misses: u8,
+    retry_at: Option<std::time::Instant>,
+}
+impl SourceHealth {
+    fn record(&mut self, found: bool, elapsed: Duration, source: &str) {
+        let threshold = if source == "kugou" { Duration::from_millis(2200) } else { Duration::from_secs(5) };
+        if found || elapsed < threshold {
+            *self = Self::default();
+        } else {
+            self.slow_misses = self.slow_misses.saturating_add(1);
+            if self.slow_misses >= 2 {
+                self.retry_at = Some(std::time::Instant::now() + Duration::from_secs(30));
+            }
+        }
+    }
+    fn cooling(&self) -> bool {
+        self.retry_at.is_some_and(|deadline| deadline > std::time::Instant::now())
+    }
+}
+
+fn cache_covers(disk: &Value, providers: &[String]) -> bool {
+    if disk["complete"] == false { return false; }
+    let Some(queried) = disk["queried"].as_array() else { return false; };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis() as u64;
+    let saved = disk["savedAtMs"].as_u64().unwrap_or_default();
+    saved <= now && now - saved < 7 * 86_400_000 &&
+        (queried.is_empty() || (!providers.is_empty() &&
+        providers.iter().all(|p| queried.iter().any(|v| v.as_str() == Some(p.as_str())))))
+}
+
+#[test]
+fn provider_cache_never_hides_new_sources() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let mut disk = json!({"savedAtMs":now,"queried":["lrclib_line"]});
+    assert!(cache_covers(&disk, &["lrclib_line".into()]));
+    assert!(!cache_covers(&disk, &["better_syllable".into()]));
+    assert!(!cache_covers(&disk, &[]));
+    disk["complete"] = json!(false);
+    assert!(!cache_covers(&disk, &["lrclib_line".into()]));
+    disk["complete"] = json!(true);
+    disk["savedAtMs"] = json!(1);
+    assert!(!cache_covers(&disk, &["lrclib_line".into()]));
+}
+
+#[test]
+fn source_cooldown_only_after_repeated_slow_misses() {
+    let mut health = SourceHealth::default();
+    for _ in 0..5 { health.record(false, Duration::from_millis(250), "test"); }
+    assert!(!health.cooling());
+    health.record(false, Duration::from_secs(6), "test");
+    assert!(!health.cooling());
+    health.record(false, Duration::from_secs(6), "test");
+    assert!(health.cooling());
+    health.record(true, Duration::from_secs(6), "test");
+    assert!(!health.cooling());
+}
+
 #[tauri::command]
 pub async fn song_lyrics(
     app: AppHandle,
@@ -566,7 +639,8 @@ pub async fn song_lyrics(
     duration: Option<f64>,
     providers: Option<Vec<String>>,
     force_refresh: Option<bool>,
-) -> Result<Vec<Version>, String> {
+    on_progress: tauri::ipc::Channel<Vec<Version>>,
+) -> Result<LyricsFetch, String> {
     if !crate::catalog::valid_id(&song.id)
         || song.title.is_empty()
         || song.title.chars().count() > 240
@@ -575,17 +649,14 @@ pub async fn song_lyrics(
     }
 
     let req_providers = providers.unwrap_or_default();
-    let query_all = req_providers.is_empty();
-    let want = move |key: &str| -> bool {
-        query_all || req_providers.iter().any(|p| p.contains(key))
-    };
-
-    let want_better = want("better") || want("syllable") || want("portato") || want("legato");
-    let want_lyricsplus = want("lyricsplus") || want("syllable") || want("line");
+    let want = |key: &str| req_providers.is_empty() || req_providers.iter()
+        .any(|p| p.split('_').next() == Some(key));
+    let want_better = want("better") || want("portato") || want("legato") || want("musixmatch") || want("binilyrics");
+    let want_lyricsplus = want("lyricsplus");
     let want_unison = want("unison");
-    let want_lrc = want("lrclib") || want("line") || want("text");
-    let want_kugou = want("kugou") || want("line");
-    let want_zemer = want("zemer") || want("line");
+    let want_lrc = want("lrclib");
+    let want_kugou = want("kugou");
+    let want_zemer = want("zemer");
     let want_youtube = want("youtube") || want("captions");
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -593,10 +664,13 @@ pub async fn song_lyrics(
         let _ = perform_electron_migration(&app, false);
         let preferred_source = load_source_choice(&app, &song.id);
         let force = force_refresh.unwrap_or(false);
-        let legacy_versions = load_legacy_versions_for_id(&app, &song.id);
-        let disk_versions = load_disk_versions(&app, &song.id);
-        // Cache-first priority: return immediately when disk cache already holds fetched versions (unless force-refreshed).
-        if !force && !disk_versions.is_empty() {
+        let mut legacy_versions = load_legacy_versions_for_id(&app, &song.id);
+        if let Some(dir) = cache_dir(&app) { legacy_versions.extend(connect_sync::mobile(&dir,&song.id)); }
+        let disk = cache_dir(&app).and_then(|dir| read_json(
+            &dir.join(format!("next_{}.json", video_hash(&song.id))), 8_000_000
+        )).unwrap_or_default();
+        let disk_versions = serde_json::from_value::<Vec<Version>>(disk["versions"].clone()).unwrap_or_default();
+        if !force && !disk_versions.is_empty() && cache_covers(&disk, &req_providers) {
             let mut cached_versions = Vec::new();
             let mut seen_cached = HashSet::new();
             for v in legacy_versions.into_iter().chain(disk_versions.into_iter()) {
@@ -614,81 +688,90 @@ pub async fn song_lyrics(
                     "elapsedMs": started.elapsed().as_millis() as u64,
                 }),
             );
-            return cached_versions;
+            return LyricsFetch { versions: cached_versions, cacheable: false };
         }
+        // Refreshes may overlap prefetches. Only the newest request may commit to disk.
+        static HEALTH: std::sync::LazyLock<std::sync::Mutex<HashMap<&'static str, SourceHealth>>> =
+            std::sync::LazyLock::new(Default::default);
+        let mut cacheable = true;
+        let ticket = uuid::Uuid::new_v4();
+        if let Ok(mut writers) = WRITERS.lock() { writers.insert(song.id.clone(), ticket); }
+        let mut first_ms = None;
         let result = std::thread::scope(|scope| {
-            let pinned = preferred_source.as_deref().and_then(|key| {
-                key.strip_prefix("unison:").map(|uid| {
-                    let uid_owned = uid.to_owned();
-                    scope.spawn(move || unison_lyrics_by_id(&uid_owned))
-                })
-            });
-            let better = want_better.then(|| scope.spawn(|| better_lyrics(&song, duration)));
-            let lyricsplus = want_lyricsplus.then(|| scope.spawn(|| lyricsplus_lyrics(&song, duration)));
-            let unison = want_unison.then(|| scope.spawn(|| unison_lyrics(&song, duration)));
-            let lrc = want_lrc.then(|| scope.spawn(|| lrclib(&song, duration)));
-            let kugou = want_kugou.then(|| scope.spawn(|| kugou_lyrics(&song, duration)));
-            let zemer = want_zemer.then(|| scope.spawn(|| zemer_lyrics(&song)));
-            let native = if want_youtube {
-                native_lyrics(&song.id)
-            } else {
-                vec![]
-            };
-
-            let mut versions = Vec::new();
-            let mut seen_ids = HashSet::new();
-            let mut push_list = |list: Vec<Version>| {
-                for v in list {
-                    if seen_ids.insert(v.id.clone()) {
-                        versions.push(v);
+            let (tx, rx) = std::sync::mpsc::channel();
+            macro_rules! query {
+                ($index:expr, $name:literal, $fetch:expr) => {{
+                    let skip = !force && HEALTH.lock().ok().is_some_and(|map|
+                        map.get($name).is_some_and(SourceHealth::cooling));
+                    if skip {
+                        cacheable = false;
+                        crate::logger::log_event(&app, "lyrics.backoff", json!({"source":$name}));
+                    } else {
+                        let sender = tx.clone();
+                        let work = $fetch;
+                        scope.spawn(move || {
+                            let start = std::time::Instant::now();
+                            let batch: Vec<Version> = work();
+                            let _ = sender.send(($index, $name, batch, start.elapsed(), true));
+                        });
                     }
+                }};
+            }
+            if want_unison {
+                if let Some(uid) = preferred_source.as_deref().and_then(|k| k.strip_prefix("unison:")) {
+                    query!(0, "pinned", move || unison_lyrics_by_id(uid).into_iter().collect());
                 }
-            };
-            if let Some(task) = pinned {
-                if let Ok(Some(v)) = task.join() {
-                    push_list(vec![v]);
+                query!(3, "unison", || unison_lyrics(&song, duration));
+            }
+            if want_better {
+                let sender = tx.clone();
+                let early = move |batch: &[Version]| {
+                    if !batch.is_empty() { let _ = sender.send((1, "better", batch.to_vec(), started.elapsed(), false)); }
+                };
+                query!(1, "better", || better_lyrics_progress(&song, duration, early));
+            }
+            if want_lyricsplus { query!(2, "lyricsplus", || lyricsplus_lyrics(&song, duration)); }
+            if want_lrc { query!(4, "lrclib", || lrclib(&song, duration)); }
+            if want_kugou { query!(5, "kugou", || kugou_lyrics(&song, duration)); }
+            if want_zemer { query!(6, "zemer", || zemer_lyrics(&song)); }
+            if want_youtube {
+                query!(7, "youtube", || {
+                    let lines = native_lyrics(&song.id);
+                    if lines.is_empty() { vec![] } else {
+                        vec![Version { id: "youtube:text".into(), name: "YouTube Music · 文本".into(), synced: false, lines }]
+                    }
+                });
+            }
+            drop(tx);
+            let mut batches = std::collections::BTreeMap::new();
+            let mut backup = disk_versions;
+            backup.extend(legacy_versions);
+            if !backup.is_empty() { let _ = on_progress.send(backup.clone()); }
+            for (index, name, mut batch, elapsed, complete) in rx {
+                batch.retain(|v| !v.lines.is_empty());
+                if !complete {
+                    first_ms.get_or_insert_with(|| started.elapsed().as_millis());
+                    let _ = on_progress.send(batch);
+                    continue;
+                }
+                if let Ok(mut health) = HEALTH.lock() {
+                    health.entry(name).or_default().record(!batch.is_empty(), elapsed, name);
+                }
+                if batch.is_empty() && (elapsed >= Duration::from_secs(5) || (name == "kugou" && elapsed >= Duration::from_millis(2200))) { cacheable = false; }
+                crate::logger::log_event(&app, "lyrics.source", json!({
+                    "source": name, "versions":batch.len(), "elapsedMs":elapsed.as_millis()
+                }));
+                if !batch.is_empty() {
+                    first_ms.get_or_insert_with(|| started.elapsed().as_millis());
+                    let _ = on_progress.send(batch.clone());
+                    batches.insert(index, batch);
                 }
             }
-            if let Some(task) = better {
-                if let Ok(list) = task.join() {
-                    push_list(list);
-                }
-            }
-            if let Some(task) = lyricsplus {
-                if let Ok(list) = task.join() {
-                    push_list(list);
-                }
-            }
-            if let Some(task) = unison {
-                if let Ok(list) = task.join() {
-                    push_list(list);
-                }
-            }
-            if let Some(task) = lrc {
-                if let Ok(list) = task.join() {
-                    push_list(list);
-                }
-            }
-            if let Some(task) = kugou {
-                if let Ok(list) = task.join() {
-                    push_list(list);
-                }
-            }
-            if let Some(task) = zemer {
-                if let Ok(list) = task.join() {
-                    push_list(list);
-                }
-            }
-            if !native.is_empty() {
-                push_list(vec![Version {
-                    id: "youtube:text".into(),
-                    name: "YouTube Music · 文本".into(),
-                    synced: false,
-                    lines: native,
-                }]);
-            }
-            // Preserve Electron legacy versions alongside newly fetched online sources
-            push_list(legacy_versions);
+            let has_online = !batches.is_empty();
+            cacheable &= has_online;
+            let mut seen = HashSet::new();
+            let mut versions: Vec<_> = batches.into_values().flatten().chain(backup)
+                .filter(|v| seen.insert(v.id.clone())).collect();
             if let Some(ref pref) = preferred_source {
                 let target_id = map_source_key_to_version_id(pref);
                 if let Some(pos) = versions.iter().position(|v| v.id == target_id || v.id == *pref) {
@@ -696,10 +779,13 @@ pub async fn song_lyrics(
                     versions.insert(0, item);
                 }
             }
-            if versions.is_empty() {
-                versions = disk_versions;
-            } else {
-                save_disk_versions(&app, &song, &versions);
+            if let Ok(mut writers) = WRITERS.lock() {
+                if writers.get(&song.id) == Some(&ticket) {
+                    writers.remove(&song.id);
+                    if has_online { save_queried_versions(&app, &song, &versions, &req_providers, cacheable); }
+                } else {
+                    cacheable = false;
+                }
             }
             versions
         });
@@ -709,10 +795,11 @@ pub async fn song_lyrics(
             json!({
                 "idLen": song.id.len(),
                 "versions": result.len(),
+                "firstOnlineMs": first_ms,
                 "elapsedMs": started.elapsed().as_millis() as u64,
             }),
         );
-        result
+        LyricsFetch { versions: result, cacheable }
     })
     .await
     .map_err(|error| error.to_string())
@@ -1418,6 +1505,10 @@ fn better_v2_lyrics(
 }
 
 pub(crate) fn better_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
+    better_lyrics_progress(song, duration, |_| {})
+}
+
+fn better_lyrics_progress(song: &Song, duration: Option<f64>, progress: impl Fn(&[Version])) -> Vec<Version> {
     let title = clean_song_title(&song.title);
     let artist = clean_song_artist(artist_name(&song.detail));
     let mut versions = Vec::new();
@@ -1427,6 +1518,8 @@ pub(crate) fn better_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> 
     let v2_agent = lyrics_http_agent(14);
     better_v2_lyrics(&v2_agent, song, &title, &artist, duration, &mut versions, &mut seen);
 
+    progress(&versions);
+    let old_len = versions.len();
     let agent = lyrics_http_agent(6);
     // 2. Direct Better Lyrics public endpoints (QQ Portato, Kugou Legato, public TTML)
     if !seen.contains("better_portato:word") {
@@ -1456,6 +1549,8 @@ pub(crate) fn better_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> 
         }
     }
 
+    progress(&versions[old_len..]);
+    let old_len = versions.len();
     if !seen.contains("better_legato:line") {
         if let Ok(mut addr) = url::Url::parse("https://api.betterlyrics.org/kugou/getLyrics") {
             {
@@ -1483,6 +1578,7 @@ pub(crate) fn better_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> 
         }
     }
 
+    progress(&versions[old_len..]);
     for base in [
         "https://api.betterlyrics.org/getLyrics",
         "https://lyrics-api.boidu.dev/getLyrics",
@@ -1660,6 +1756,8 @@ pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
     } else {
         format!("{title} - {artist}")
     };
+    let started = std::time::Instant::now();
+    let remaining = || Duration::from_millis(2400).saturating_sub(started.elapsed()).clamp(Duration::from_millis(1), Duration::from_millis(1250));
     let agent = lyrics_http_agent(5);
     let mut candidate: Option<(i64, String)> = None;
 
@@ -1670,7 +1768,7 @@ pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
             .append_pair("pagesize", "8")
             .append_pair("showtype", "0")
             .append_pair("keyword", &keyword);
-        if let Ok(mut resp) = agent.get(addr.as_str()).call() {
+        if let Ok(mut resp) = agent.get(addr.as_str()).config().timeout_global(Some(remaining())).build().call() {
             if let Ok(val) = resp.body_mut().with_config().limit(1_000_000).read_json::<Value>() {
                 if let Some(items) = val["data"]["info"].as_array() {
                     for item in items {
@@ -1688,7 +1786,7 @@ pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
                                     .append_pair("man", "yes")
                                     .append_pair("client", "pc")
                                     .append_pair("hash", hash);
-                                if let Ok(mut sresp) = agent.get(saddr.as_str()).call() {
+                                if let Ok(mut sresp) = agent.get(saddr.as_str()).config().timeout_global(Some(remaining())).build().call() {
                                     if let Ok(sval) = sresp.body_mut().with_config().limit(1_000_000).read_json::<Value>() {
                                         if let Some(first) = sval["candidates"].as_array().and_then(|a| a.first()) {
                                             if let (Some(id), Some(key)) = (first["id"].as_i64(), first["accesskey"].as_str()) {
@@ -1718,7 +1816,7 @@ pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
                     qp.append_pair("duration", &((d * 1000.0).round() as i64).to_string());
                 }
             }
-            if let Ok(mut resp) = agent.get(addr.as_str()).call() {
+            if let Ok(mut resp) = agent.get(addr.as_str()).config().timeout_global(Some(remaining())).build().call() {
                 if let Ok(val) = resp.body_mut().with_config().limit(1_000_000).read_json::<Value>() {
                     if let Some(first) = val["candidates"].as_array().and_then(|a| a.first()) {
                         if let (Some(id), Some(key)) = (first["id"].as_i64(), first["accesskey"].as_str()) {
@@ -1744,7 +1842,7 @@ pub(crate) fn kugou_lyrics(song: &Song, duration: Option<f64>) -> Vec<Version> {
         .append_pair("ver", "1")
         .append_pair("id", &id.to_string())
         .append_pair("accesskey", &accesskey);
-    let Ok(mut resp) = agent.get(daddr.as_str()).call() else {
+    let Ok(mut resp) = agent.get(daddr.as_str()).config().timeout_global(Some(remaining())).build().call() else {
         return Vec::new();
     };
     let Ok(val) = resp.body_mut().with_config().limit(1_000_000).read_json::<Value>() else {

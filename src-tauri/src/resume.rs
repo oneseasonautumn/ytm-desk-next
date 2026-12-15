@@ -57,6 +57,7 @@ pub(crate) struct AudioEffects {
     pub reverb: Reverb,
     pub vocal_removal: bool,
     pub loudness_normalization: bool,
+    pub loudness_target: i8,
     pub crossfade_seconds: u8,
     pub silence_trim: bool,
 }
@@ -69,6 +70,7 @@ impl Default for AudioEffects {
             reverb: Reverb::Off,
             vocal_removal: false,
             loudness_normalization: false,
+            loudness_target: -14,
             crossfade_seconds: 0,
             silence_trim: false,
         }
@@ -95,6 +97,7 @@ impl AudioEffects {
     pub fn validated(self) -> Result<Self, String> {
         if (0.5..=2.0).contains(&self.speed)
             && (-12..=12).contains(&self.pitch)
+            && matches!(self.loudness_target, -14 | -16 | -18)
             && self.crossfade_seconds <= 12
         {
             Ok(self)

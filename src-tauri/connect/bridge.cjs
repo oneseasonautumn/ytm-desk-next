@@ -54,7 +54,7 @@ function ask(message) {
       requests.delete(request);
       reject(Error('Desktop response timed out'));
     }, message.type === 'confirm' ? 85000 :
-      ['receive', 'play-track', 'queue-play', 'next', 'previous', 'queue-add', 'queue-add-next'].includes(message.action) ? 33500 : 4000);
+      ['lyrics-cache-page','receive', 'play-track', 'queue-play', 'next', 'previous', 'queue-add', 'queue-add-next'].includes(message.action) ? 33500 : 4000);
     requests.set(request, response => {
       clearTimeout(timeout);
       if (response.error) reject(Error(response.error)); else resolve(response.value);
@@ -203,14 +203,35 @@ async function handleRpc(rpc) {
       }
       case 'command': {
         if (!remoteState.connectedHost || !remoteState.binding) throw Error('尚未连接到任何远程设备');
-        const snap = await client.command(
-          remoteState.connectedHost,
-          remoteState.binding,
-          params.action,
-          params.id,
-          params.value,
-          params.context
-        );
+        const peer = remoteState.binding;
+        let snap;
+        try {
+          snap = await client.command(
+            remoteState.connectedHost,
+            remoteState.binding,
+            params.action,
+            params.id,
+            params.value,
+            params.context
+          );
+        } catch (err) {
+          if (!err || err.status === 401 || remoteState.binding !== peer) throw err;
+          // Remote phone/PC may have restarted on a new ephemeral port; rediscover & retry once.
+          const found = await client.discover(record.id, 900).catch(() => []);
+          if (remoteState.binding !== peer) throw Error('连接已切换');
+          const refreshed = found.find(h => h.id === remoteState.connectedHost.id);
+          if (!refreshed) throw err;
+          remoteState.connectedHost = refreshed;
+          snap = await client.command(
+            remoteState.connectedHost,
+            remoteState.binding,
+            params.action,
+            params.id,
+            params.value,
+            params.context
+          );
+        }
+        if (peer !== remoteState.binding) throw Error('连接已切换');
         if (params.action === 'queue') {
           remoteState.queue = snap;
         } else {
@@ -235,17 +256,29 @@ async function handleRpc(rpc) {
 async function main() {
   let server = null;
   let hostError = null;
-  try {
-    server = await startConnect(action, pairing);
-  } catch (err) {
-    hostError = err && err.message ? err.message : String(err);
+  let startingHost = false;
+  async function ensureHostServer() {
+    if (server || startingHost) return Boolean(server);
+    startingHost = true;
+    try {
+      server = await startConnect(action, pairing);
+      hostError = null;
+      return true;
+    } catch (err) {
+      hostError = err && err.message ? err.message : String(err);
+      return false;
+    } finally {
+      startingHost = false;
+    }
   }
+  await ensureHostServer();
 
   const input = readline.createInterface({ input: process.stdin });
-  input.on('line', line => {
+  input.on('line', async line => {
     let response;
     try { response = JSON.parse(line); } catch { return; }
     if (response.open) {
+      if (!server) await ensureHostServer();
       if (!server) {
         send({ type: 'notice', message: `本地被控服务未启动: ${hostError || '端口被占用'}` });
         return;
@@ -267,40 +300,54 @@ async function main() {
   let pollingHost = false;
   let pollingRemote = false;
   let remotePollCounter = 0;
+  let failedPeer, retryAt = 0, failures = 0;
 
   const ticker = setInterval(async () => {
-    if (server && !pollingHost && pairing.names.length) {
+    if (server && !pollingHost && server.hasWatchers()) {
       pollingHost = true;
       try {
         const state = await action('status');
-        server.publish(JSON.stringify([state.id, state.playing, state.volume, state.durationMs]));
+        server.publish(JSON.stringify([state.id, state.playing, state.volume, state.durationMs, state.queueRevision]));
       } catch {} finally { pollingHost = false; }
     }
 
     if (remoteState.connectedHost && remoteState.binding && !remoteState.busy && !pollingRemote) {
+      const peer = remoteState.binding;
+      if (failedPeer === peer && Date.now() < retryAt) return;
       pollingRemote = true;
       remotePollCounter++;
       try {
         const snap = await client.command(remoteState.connectedHost, remoteState.binding, 'status');
-        const changedTrack = !remoteState.snapshot || remoteState.snapshot.id !== snap.id;
+        if (remoteState.binding !== peer || remoteState.busy) return;
+        const changedTrack = failures > 0 || !remoteState.snapshot || remoteState.snapshot.id !== snap.id || remoteState.snapshot.queueRevision !== snap.queueRevision;
+        failures = 0;
+        failedPeer = null;
         remoteState.snapshot = snap;
         remoteState.warning = null;
-        if (changedTrack || remotePollCounter % 4 === 0) {
+        if (changedTrack || remotePollCounter % (snap.queueRevision ? 30 : 4) === 0) {
           try {
-            remoteState.queue = await client.command(remoteState.connectedHost, remoteState.binding, 'queue');
+            const queue = await client.command(remoteState.connectedHost, peer, 'queue');
+            if (remoteState.binding !== peer) return;
+            remoteState.queue = queue;
           } catch {}
         }
         emitRemote();
       } catch (err) {
+        if (remoteState.binding !== peer) return;
+        failedPeer = peer;
+        retryAt = Date.now() + Math.min(30000, 1000 * 2 ** Math.min(failures++, 5));
         if (err && err.status === 401) {
+          retryAt = Infinity;
           remoteState.warning = '远程设备已取消授权，请重新配对';
         } else {
           remoteState.warning = '远程设备暂时无响应，正在重试…';
           try {
             const found = await client.discover(record.id, 900);
+            if (remoteState.binding !== peer) return;
             const refreshed = found.find(h => h.id === remoteState.connectedHost.id);
             if (refreshed && refreshed.address !== remoteState.connectedHost.address) {
               remoteState.connectedHost = refreshed;
+              retryAt = 0;
             }
           } catch {}
         }

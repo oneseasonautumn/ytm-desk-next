@@ -202,12 +202,20 @@ impl OnlineCache {
     }
 
     pub(crate) fn clear_audio_cache(&self) {
+        self.reset_stream_links();
+        self.remove_audio_files();
+    }
+
+    pub(crate) fn reset_stream_links(&self) {
         if let Ok(mut entries) = self.resolved.lock() {
             entries.clear();
         }
         if let Some(disk) = self.disk_links.get() {
             disk.clear();
         }
+    }
+
+    fn remove_audio_files(&self) {
         if let Ok(files) = std::fs::read_dir(&self.directory) {
             for entry in files.flatten() {
                 let path = entry.path();
@@ -548,9 +556,8 @@ fn resolved_audio_inner(
         .unwrap_or_else(crate::audio_source::agent);
     let mpv_active = preferred_mpv(app).is_some();
     let tools = audio_tools(app).ok();
-    let stream = cache
-        .disk_links
-        .get()
+    let stream = (crate::stream_mode::limit() == u64::MAX).then_some(&cache.disk_links)
+        .and_then(|links| links.get())
         .and_then(|disk| disk.get(&agent, id))
         .map(|url| crate::audio_source::ResolvedStream {
             is_opus: url.contains("mime=audio%2Fwebm") || url.contains("mime=audio/webm"),
@@ -599,6 +606,7 @@ pub(crate) fn clear_resolved_audio(app: &AppHandle, id: &str) {
 }
 
 pub(crate) fn remember_audio(app: &AppHandle, id: &str, url: &str) {
+    if crate::stream_mode::limit() != u64::MAX { return; }
     if let Some(cache) = app.state::<OnlineCache>().disk_links.get() {
         cache.save(id, url);
     }
@@ -1087,6 +1095,7 @@ pub(crate) async fn queue_collection(
     if songs.is_empty() {
         return Err("队列需要至少 1 首有效歌曲".into());
     }
+    let selection = matches!(mode, crate::playback::QueueMode::Play).then(|| playback.begin_selection());
     let requested_start = index.unwrap_or_default().min(songs.len().saturating_sub(1));
     let mut filtered = Vec::with_capacity(songs.len().min(2000));
     let mut start = 0usize;
@@ -1139,15 +1148,14 @@ pub(crate) async fn queue_collection(
     })
     .await
     .map_err(|error| error.to_string())??;
-    let snap = playback
-        .request(crate::playback::Command::QueueOnline(
-            entries,
-            mode,
-            start,
-            shuffle.unwrap_or_default(),
-            session,
-        ))
-        .await?;
+    let command = crate::playback::Command::QueueOnline(
+        entries, mode, start, shuffle.unwrap_or_default(), session,
+    );
+    let command = match selection {
+        Some(ticket) => ticket.ready(command),
+        None => command,
+    };
+    let snap = playback.request(command).await?;
     crate::phone::spawn_title_enrichment(app_for_enrich, pb_for_enrich, enrich_list);
     Ok(snap)
 }
@@ -1158,6 +1166,7 @@ pub(crate) async fn play_song(
     playback: crate::playback::Playback,
 ) -> Result<crate::playback::Snapshot, String> {
     check_song(&song)?;
+    let selection = playback.begin_selection();
     if song.title.trim().is_empty() || song.title.trim() == song.id {
         let looked = crate::phone::lookup_song(song.id.clone()).await;
         if !looked.title.is_empty() {
@@ -1167,6 +1176,7 @@ pub(crate) async fn play_song(
             song.detail = looked.detail;
         }
     }
+    selection.check()?;
     let title_cached = crate::phone::apply_cached_bilingual_title(&app, &mut song);
     let enrich_song = if title_cached { None } else { Some(song.clone()) };
     let app_for_enrich = app.clone();
@@ -1184,7 +1194,7 @@ pub(crate) async fn play_song(
     .await
     .map_err(|e| e.to_string())??;
     let snap = playback
-        .request(crate::playback::Command::PlayOnline(path, song, session))
+        .request(selection.ready(crate::playback::Command::PlayOnline(path, song, session)))
         .await?;
     if let Some(s) = enrich_song {
         crate::phone::spawn_title_enrichment(app_for_enrich, playback, vec![s]);

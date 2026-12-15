@@ -6,7 +6,7 @@ const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto')
 
 const privateIp = ip => /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(ip || '');
 const videoId = /^[\w-]{11}$/;
-const pairedActions = new Set(['lyrics-sources', 'lyrics-select', 'lyrics-current', 'lyrics-cache-page', 'lyrics-cache-record', 'discord-phone']);
+const pairedActions = new Set(['lyrics-put', 'favorites-sync', 'lyrics-sources', 'lyrics-select', 'lyrics-current', 'lyrics-cache-page', 'lyrics-cache-record', 'discord-phone']);
 const actions = new Set(['status', 'play', 'resume', 'pause', 'previous', 'next', 'seek', 'volume-set', 'receive', 'release', 'play-track', 'watch', 'queue', 'queue-play', 'queue-add', 'queue-add-next', 'queue-shuffle', 'queue-repeat', ...pairedActions]);
 
 function encrypt(key, plaintext, aad) {
@@ -24,9 +24,6 @@ function decrypt(key, packet) {
 }
 
 async function startConnect(onAction, pairing) {
-  const addresses = Object.values(os.networkInterfaces()).flat().filter(item =>
-    item.family === 'IPv4' && !item.internal && privateIp(item.address));
-  if (!addresses.length) throw Error('找不到局域网 IPv4 地址');
   const legacyKey = randomBytes(32);
   const seen = new Map();
   let switching = false;
@@ -36,20 +33,24 @@ async function startConnect(onAction, pairing) {
     if (signature === lastSignature) return;
     lastSignature = signature;
     revision = (revision + 1) % 2147483647;
-    for (const resolve of listeners) resolve();
+    for (const resolve of [...listeners]) resolve();
   }
-  function waitForChange(res) {
-    if (listeners.size >= 24) return Promise.resolve();
+  function waitForChange(req, res) {
+    if (listeners.size >= 24) {
+      return new Promise(resolve => setTimeout(resolve, 250));
+    }
     return new Promise(resolve => {
       const done = () => {
         clearTimeout(timer);
         res.removeListener('close', done);
+        req.socket?.removeListener('close', done);
         listeners.delete(done);
         resolve();
       };
       const timer = setTimeout(done, 8000);
       listeners.add(done);
       res.once('close', done);
+      req.socket?.once('close', done);
     });
   }
   const server = http.createServer(async (req, res) => {
@@ -58,13 +59,19 @@ async function startConnect(onAction, pairing) {
     const isPairing = pairing && ['/connect/v2/begin', '/connect/v2/finish'].includes(req.url);
     if (!isPairing && req.url !== '/connect/v1') return reject(404);
     const size = Number(req.headers['content-length']);
-    if (!Number.isInteger(size) || size < (isPairing ? 2 : 29) || size > 2048) return reject(400);
+    if (!Number.isInteger(size) || size < (isPairing ? 2 : 29) || size > (isPairing || !pairing ? 2048 : 786432)) return reject(400);
     const key = isPairing ? null : pairing ? pairing.getKey(req.headers['x-ytm-peer']) : legacyKey;
     if (!isPairing && !key) return reject(401);
     let packet, request;
     try {
       const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
+      let received = 0;
+      const limit = isPairing || !pairing ? 2048 : 786432;
+      for await (const chunk of req) {
+        received += chunk.length;
+        if (received > limit) return reject(413);
+        chunks.push(chunk);
+      }
       packet = Buffer.concat(chunks);
       request = isPairing ? JSON.parse(packet) : decrypt(key, packet);
     } catch { return reject(401); }
@@ -95,7 +102,7 @@ async function startConnect(onAction, pairing) {
     };
     const { action, id, value, context } = request;
     if (!actions.has(action) || (!pairing && pairedActions.has(action))) return reply({ error: 'Unsupported command' });
-    if (['receive', 'release', 'play-track', 'queue-play', 'queue-add', 'queue-add-next', 'lyrics-sources', 'lyrics-select', 'lyrics-current', 'discord-phone'].includes(action) && (typeof id !== 'string' || !videoId.test(id)))
+    if (['lyrics-put','receive', 'release', 'play-track', 'queue-play', 'queue-add', 'queue-add-next', 'lyrics-sources', 'lyrics-select', 'lyrics-current', 'discord-phone'].includes(action) && (typeof id !== 'string' || !videoId.test(id)))
       return reply({ error: 'Invalid track' });
     if (['seek', 'receive'].includes(action) && (!Number.isInteger(value) || value < 0 || value > 86400000))
       return reply({ error: 'Invalid position' });
@@ -111,29 +118,30 @@ async function startConnect(onAction, pairing) {
           (value !== -1 && (typeof context !== 'string' || context.length > 700))))
       return reply({ error: 'Invalid phone activity' });
     if (context !== undefined && !(typeof context === 'string' && (
+      (['lyrics-put','favorites-sync','receive'].includes(action) && pairing && context.length <= 524288) ||
       (action === 'play-track' && /^[\w-]{2,128}$/.test(context)) ||
       (action === 'lyrics-select' && context.length > 0 && context.length <= 300) ||
       (action === 'discord-phone' && context.length <= 700)
     ))) return reply({ error: 'Invalid playback context' });
     if (action === 'watch') {
       if (!Number.isInteger(value) || value < -1) return reply({ error: 'Invalid revision' });
-      if (value === revision) await waitForChange(res);
-      if (!res.destroyed) {
+      if (value === revision) await waitForChange(req, res);
+      if (!res.destroyed && !req.socket?.destroyed) {
         try { reply({ ok: true, state: { ...(await onAction('status')), revision } }); }
         catch { reply({ error: 'Playback state unavailable' }); }
       }
       return;
     }
-    if (switching && action !== 'status' && action !== 'queue') return reply({ error: 'Transfer in progress' });
+    if (switching && action !== 'status' && action !== 'queue' && !pairedActions.has(action)) return reply({ error: 'Transfer in progress' });
     const startsTrack = ['receive', 'play-track', 'queue-play', 'next', 'previous'].includes(action);
     if (startsTrack) switching = true;
     try { reply({ ok: true, state: await onAction(action, id, value, context) }); }
     catch (error) { reply({ error: String(error.message || error).slice(0, 160) }); }
     finally { if (startsTrack) switching = false; }
   });
-  server.requestTimeout = 5000;
-  server.headersTimeout = 5000;
-  server.keepAliveTimeout = 1000;
+  server.requestTimeout = 100000;
+  server.headersTimeout = 10000;
+  server.keepAliveTimeout = 5000;
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '0.0.0.0', resolve);
@@ -144,6 +152,7 @@ async function startConnect(onAction, pairing) {
   } catch (error) { server.close(); throw error; }
   return {
     publish,
+    hasWatchers: () => listeners.size > 0,
     close() { stopDiscovery?.(); server.close(); server.closeAllConnections(); }
   };
 }

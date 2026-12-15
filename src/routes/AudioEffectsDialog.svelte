@@ -418,7 +418,7 @@
                 <option value="custom">{t('自定义曲线')}</option>
               {/if}
               {#each eqPresets as p (p.id)}
-                <option value={p.id}>{p.label}</option>
+                <option value={p.id}>{t(p.label)}</option>
               {/each}
             </select>
             <label class="eq-headroom-chk" title={t('开启后增益过高时自动限制峰值避免爆音')}>
@@ -453,7 +453,7 @@
                 class:active={activeEqPresetId === p.id}
                 onclick={() => applyEqPreset(p.id)}
               >
-                {p.label}
+                {t(p.label)}
               </button>
             {/each}
           </div>

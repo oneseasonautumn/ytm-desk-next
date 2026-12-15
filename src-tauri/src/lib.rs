@@ -1,6 +1,7 @@
 mod account;
 mod audio_relay;
 mod audio_source;
+mod stream_mode;
 mod browser_sync;
 mod catalog;
 mod cipher;
@@ -9,6 +10,7 @@ mod discord;
 mod discovery;
 mod hotkeys;
 mod karaoke;
+mod keyboard_rgb;
 mod lan_hub;
 mod listen_together;
 mod lyrics;
@@ -29,6 +31,7 @@ mod resume;
 mod runtime_deps;
 mod scrobble;
 mod settings_tools;
+mod update_verify;
 mod single_instance;
 mod spectrum;
 mod sponsorblock;
@@ -76,6 +79,7 @@ pub fn run() {
             single_instance::spawn_wake_listener(app.handle().clone());
             settings_tools::load_proxy(app.handle());
             let cache = catalog::OnlineCache::new(app.handle())?;
+            stream_mode::init(app.handle());
             cache.load_engine(app.handle());
             app.manage(cache);
             app.manage(desktop_settings::DesktopSettings::load(app.handle()));
@@ -191,7 +195,13 @@ pub fn run() {
                 desktop_settings::desktop_icon,
                 desktop_settings::wallpaper_palette,
                 desktop_settings::artwork_accent,
+                desktop_settings::list_monitors,
+                desktop_settings::immersive_display_mode,
+                desktop_settings::set_floating_widgets_suppressed,
                 desktop_settings::window_control,
+                keyboard_rgb::keyboard_rgb_status,
+                keyboard_rgb::keyboard_rgb_set_color,
+                keyboard_rgb::keyboard_rgb_rhythm_config,
                 discovery::browse_shelves,
                 discovery::browse_explore_section,
                 discovery::discover_cards,
@@ -201,6 +211,8 @@ pub fn run() {
                 discovery::collection_details,
                 discovery::radio_tracks,
                 discovery::track_comments,
+                stream_mode::stream_mode,
+                stream_mode::set_stream_mode,
                 audio_source::track_quality,
                 lyrics::song_lyrics,
                 lyrics::legacy_lyrics,
@@ -288,6 +300,7 @@ pub fn run() {
                 phone::remote_command,
                 phone::remote_transfer_to_remote,
                 phone::remote_transfer_to_pc,
+                lyrics::connect_sync::publish_favorites,
                 phone::resolve_song_meta,
                 phone::resolve_original_titles,
                 runtime_deps::check_runtime_dependencies,

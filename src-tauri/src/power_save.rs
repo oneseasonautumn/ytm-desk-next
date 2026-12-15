@@ -242,6 +242,18 @@ fn set_webview_low_memory(window: &tauri::WebviewWindow, background: bool, hide_
     });
 }
 
+fn has_visible_floating_widgets(app: &AppHandle) -> bool {
+    let overlay_visible = app
+        .get_webview_window("overlay")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let widget_visible = app
+        .get_webview_window("now-widget")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    overlay_visible || widget_visible || crate::overlay::native_overlay_open(app)
+}
+
 fn apply_webview_power_level(app: &AppHandle, background: bool) {
     let Some(main_win) = app.get_webview_window("main") else {
         return;
@@ -253,7 +265,10 @@ fn apply_webview_power_level(app: &AppHandle, background: bool) {
         return;
     }
 
-    set_webview_low_memory(&main_win, background, true);
+    // Never hide the main WebView2 controller when floating lyrics / now-playing widget is visible,
+    // otherwise Chromium freezes JS event callbacks (e.g. fetching lyrics on track change).
+    let hide_main = !background || !has_visible_floating_widgets(app);
+    set_webview_low_memory(&main_win, background, hide_main);
 
     // Also put hidden botguard-minter (kept alive for next-track URL resolution) into LOW memory mode.
     if let Some(bg_win) = app.get_webview_window("botguard-minter") {
@@ -308,7 +323,9 @@ pub fn set_background_mode(app: &AppHandle, background: bool) {
             return;
         }
         apply_webview_power_level(&app_clone, true);
-        set_webview_eco_qos(true);
+        if !has_visible_floating_widgets(&app_clone) {
+            set_webview_eco_qos(true);
+        }
         trim_working_sets();
 
         // Second trim after WebView2 finishes V8/Blink LOW-memory GC and account-feed closes
@@ -316,7 +333,9 @@ pub fn set_background_mode(app: &AppHandle, background: bool) {
         if BG_GEN.load(Ordering::SeqCst) != epoch || !BG_MODE.load(Ordering::SeqCst) {
             return;
         }
-        set_webview_eco_qos(true);
+        if !has_visible_floating_widgets(&app_clone) {
+            set_webview_eco_qos(true);
+        }
         trim_working_sets();
 
         // Periodic gentle trim while minimized (catches temporary RAM spikes after next-track URL resolve)

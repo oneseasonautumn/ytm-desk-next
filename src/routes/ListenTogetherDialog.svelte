@@ -40,6 +40,7 @@
     users: LtUser[];
     pendingJoins: LtPendingJoin[];
     pendingSuggestions: LtPendingSuggestion[];
+    queue: LtTrack[];
     currentTrack: LtTrack | null;
     isPlaying: boolean;
     positionMs: number;

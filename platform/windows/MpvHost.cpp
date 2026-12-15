@@ -88,7 +88,7 @@ struct AudioFilters {
         }
         if (loudness) {
             if (!content.empty()) content += ',';
-            content += "loudnorm=I=-14:TP=-1.5:LRA=11";
+            content += "loudnorm=I=-" + std::to_string(loudness) + ":TP=-1.5:LRA=11";
         }
         if (silence_trim) {
             if (!content.empty()) content += ',';
@@ -141,7 +141,7 @@ struct AudioFilters {
         if (args >> vocal) {
             vocal = vocal ? 1 : 0;
             if (args >> norm) {
-                norm = norm ? 1 : 0;
+                norm = (norm == 16 || norm == 18) ? norm : (norm ? 14 : 0);
                 if (args >> trim) trim = trim ? 1 : 0;
             }
         }

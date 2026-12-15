@@ -70,10 +70,18 @@
 
   onMount(()=>{
     cached=cachedRows('lists').map(item=>({...item,kind:'playlist'}));
+    const onPlaylistsSync = () => {
+      cached = cachedRows('lists').map(item => ({ ...item, kind: 'playlist' }));
+    };
+    window.addEventListener('ytm-playlists-updated', onPlaylistsSync);
+    window.dispatchEvent(new CustomEvent('ytm-request-playlist-sync'));
     try {
       const data = JSON.parse(localStorage.getItem(playlistKey) ?? '[]');
       if (Array.isArray(data)) localLists = data.filter(list => typeof list?.id === 'string' && typeof list.name === 'string' && Array.isArray(list.tracks));
     } catch {}
+    return () => {
+      window.removeEventListener('ytm-playlists-updated', onPlaylistsSync);
+    };
   });
 
   function storeLists(next: LocalPlaylist[]) {
@@ -177,7 +185,7 @@
             while (nextTok && pages < 24 && !seen.has(nextTok) && tok === chooseToken) {
               seen.add(nextTok);
               try {
-                const more = await invoke<PageRes>('collection_page', {
+                const more: PageRes = await invoke<PageRes>('collection_page', {
                   id: reqId,
                   continuation: nextTok,
                   headerArtist: page1.headerArtist || '',

@@ -256,7 +256,6 @@
     document.body.classList.toggle('paused', !!state.title && !state.playing && !state.editing);
     toolbarEl.hidden = !state.editing;
     if (state.editing) {
-      if (state.viewport) updateViewportVars(state.viewport);
       syncToolbar(cfg);
     }
 
@@ -354,12 +353,13 @@
     }
   }
 
-  // Electron-identical YtmOverlayDrag: pointer capture + rAF IPC drag with live visibleViewport return
+  // A mouse drag needs only begin/end IPC. Keep pointer capture for release and touch fallback.
   function attachDrag(handle) {
     let pointer = null;
     let frame = null;
     let pending = Promise.resolve();
     let updating = false;
+    let native = false;
     let lastPt = { x: 0, y: 0 };
 
     const send = (phase, origin) =>
@@ -368,8 +368,9 @@
         originX: origin ? origin.x : lastPt.x,
         originY: origin ? origin.y : lastPt.y,
       }).then(vp => {
-        if (vp) updateViewportVars(vp);
-      }).catch(() => {});
+        if (phase === 'mouse') native = vp?.native === true;
+        if (phase === 'end' && vp) window.__ytmOverlaySetEdge(false, vp);
+      }).catch(() => { native = false; });
 
     const enqueue = (phase, origin) => {
       pending = pending.then(() => send(phase, origin));
@@ -401,13 +402,14 @@
         pointer = null;
         return;
       }
-      enqueue('begin', lastPt);
+      native = e.pointerType === 'mouse';
+      enqueue(native ? 'mouse' : 'begin', lastPt);
     });
 
     handle.addEventListener('pointermove', e => {
       if (e.pointerId !== pointer) return;
       lastPt = { x: e.screenX, y: e.screenY };
-      if (frame !== null || updating) return;
+      if (native || frame !== null || updating) return;
       frame = requestAnimationFrame(() => {
         frame = null;
         if (pointer !== null) {
@@ -432,7 +434,9 @@
   });
 
   window.__ytmOverlaySetEdge = function (_nearTop, nextViewport) {
-    if (nextViewport) updateViewportVars(nextViewport);
+    if (!nextViewport) return;
+    if (state) state.viewport = nextViewport;
+    updateViewportVars(nextViewport);
   };
 
   window.__ytmOverlaySetState = function (next) {
@@ -543,5 +547,5 @@
     if (payload) window.__ytmOverlaySetState(payload);
   }).catch(() => {});
 
-  setInterval(render, 80);
+  setInterval(() => { if (!state?.editing) render(); }, 80);
 })();

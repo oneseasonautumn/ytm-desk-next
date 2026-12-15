@@ -6,7 +6,8 @@
   type Song = {
     id: string;
     title: string;
-    artist: string;
+    detail: string;
+    cover: string;
     duration?: number;
     artwork?: string;
     album?: string;
@@ -119,7 +120,7 @@
     const pl = activePlaylist;
     if (!pl) return;
     diagReport = await invoke('diagnose_playlist_tracks', {
-      tracks: pl.tracks.map(tr => ({ id: tr.id, title: tr.title, artist: tr.artist || '' })),
+      tracks: pl.tracks.map(tr => ({ id: tr.id, title: tr.title, artist: tr.detail || '' })),
     });
   }
 
@@ -149,7 +150,7 @@
       for (const idx of diagReport.invalidIndices) {
         const broken = nextTracks[idx];
         if (!broken) continue;
-        const q = `${broken.title} ${broken.artist || ''}`.trim();
+        const q = `${broken.title} ${broken.detail || ''}`.trim();
         if (!q) continue;
         try {
           const found = await invoke<Song[]>('search_music', { query: q });

@@ -14,6 +14,7 @@
     reverb: 'off' | 'room' | 'hall';
     vocalRemoval?: boolean;
     loudnessNormalization?: boolean;
+    loudnessTarget?: number;
     crossfadeSeconds?: number;
     silenceTrim?: boolean;
   };
@@ -140,6 +141,16 @@
     exclusive: false,
   });
   let audioOutBusy = $state(false);
+  let streamMode = $state('auto');
+  let audioError = $state('');
+  async function saveQuality(mode: string) {
+    if (audioOutBusy) return;
+    audioOutBusy = true;
+    audioError = '';
+    try { await invoke('set_stream_mode', { mode }); streamMode = mode; }
+    catch (e) { audioError = String(e); }
+    finally { audioOutBusy = false; }
+  }
 
   async function refreshAudioOutput() {
     if (!isTauri()) return;
@@ -161,7 +172,8 @@
         device,
         exclusive,
       });
-    } catch {} finally {
+      audioError = '';
+    } catch (e) { audioError = String(e); } finally {
       audioOutBusy = false;
     }
   }
@@ -221,6 +233,7 @@
   onMount(() => {
     void refreshKaraoke();
     void refreshAudioOutput();
+    if (isTauri()) void invoke<string>('stream_mode').then(v => streamMode = v).catch(() => {});
   });
   function blockArtist(event: SubmitEvent) {
     event.preventDefault();
@@ -232,7 +245,18 @@
 </script>
 
 <div class="playback-settings-container">
-  <!-- 播放与待播清单行为 -->
+  {#if audioError}<p role="alert">{audioError}</p>{/if}
+  <div class="settings-group">
+    <label class="setting-row">
+      <span><strong>{t('在线音质')}</strong><small>{t('从下一次加载的串流生效，自动模式会在连续加载缓慢时降低码率。')}</small></span>
+      <select class="speed-select" value={streamMode} disabled={audioOutBusy} onchange={e => void saveQuality(e.currentTarget.value)}>
+        <option value="auto">{t('自动')}</option>
+        <option value="high">{t('最高可用')}</option>
+        <option value="balanced">{t('均衡')} · 160 kbps</option>
+        <option value="data">{t('省流量')} · 80 kbps</option>
+      </select>
+    </label>
+  </div>
   <div class="settings-group">
     <label class="setting-row">
       <span>
@@ -293,11 +317,17 @@
       />
     </label>
     <label class="setting-row">
+      <span><strong>{t('目标响度')}</strong></span>
+      <select class="speed-select" value={effects.loudnessTarget ?? -14} disabled={effectsDisabled || !effects.loudnessNormalization} onchange={e => setEffects({loudnessTarget: Number(e.currentTarget.value)})}>
+        {#each [-14,-16,-18] as level}<option value={level}>{level} LUFS</option>{/each}
+      </select>
+    </label>
+    <label class="setting-row">
       <span><strong>{t('交叉淡入淡出切歌 (Crossfade)')}</strong><small>{t('曲目结尾平滑混音过渡到下一首。')}</small></span>
       <select class="speed-select" aria-label={t('交叉淡入淡出')} value={effects.crossfadeSeconds ?? 0} disabled={busy}
         onchange={e => setEffects({ crossfadeSeconds: Number(e.currentTarget.value) })}>
         {#each [0, 2, 4, 6, 8, 10, 12] as secs}
-          <option value={secs}>{secs === 0 ? '关闭' : `${secs} 秒`}</option>
+          <option value={secs}>{secs === 0 ? t('关闭') : t(`${secs} 秒`)}</option>
         {/each}
       </select>
     </label>
@@ -330,7 +360,7 @@
         onchange={e => void saveAudioOutput(e.currentTarget.value, audioOutput.exclusive)}
       >
         {#each audioDevices as dev (dev.name)}
-          <option value={dev.name}>{dev.description || dev.name}</option>
+          <option value={dev.name}>{dev.name === 'auto' ? t('系统默认输出设备') : (dev.description || dev.name)}</option>
         {/each}
       </select>
     </label>

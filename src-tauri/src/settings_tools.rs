@@ -299,38 +299,9 @@ pub struct UpdateCheckResult {
     pub notes: String,
 }
 
-fn parse_semver_parts(raw: &str) -> Vec<u32> {
-    raw.trim()
-        .trim_start_matches(['v', 'V'])
-        .split('-')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .filter_map(|p| p.parse::<u32>().ok())
-        .collect()
-}
-
-fn is_newer_version(remote: &str, current: &str) -> bool {
-    let r = parse_semver_parts(remote);
-    let c = parse_semver_parts(current);
-    if r.is_empty() || c.is_empty() {
-        return false;
-    }
-    let len = r.len().max(c.len());
-    for i in 0..len {
-        let rv = *r.get(i).unwrap_or(&0);
-        let cv = *c.get(i).unwrap_or(&0);
-        if rv != cv {
-            return rv > cv;
-        }
-    }
-    false
-}
-
 fn parse_release_update(
     val: &serde_json::Value,
     current: &str,
-    force_preview_available: bool,
 ) -> Option<UpdateCheckResult> {
     let tag = val["tag_name"]
         .as_str()?
@@ -341,33 +312,13 @@ fn parse_release_update(
         return None;
     }
     let is_prerelease = val["prerelease"].as_bool().unwrap_or(false);
-    let url = val["html_url"].as_str().unwrap_or("").to_owned();
-    let download_url = val["assets"]
-        .as_array()
-        .and_then(|assets| {
-            let setup = assets.iter().find_map(|a| {
-                let n = a["name"].as_str()?.to_ascii_lowercase();
-                if n.ends_with(".exe") && n.contains("setup") {
-                    a["browser_download_url"].as_str().map(str::to_owned)
-                } else {
-                    None
-                }
-            });
-            setup.or_else(|| {
-                assets.iter().find_map(|a| {
-                    let n = a["name"].as_str()?.to_ascii_lowercase();
-                    if n.ends_with(".exe") {
-                        a["browser_download_url"].as_str().map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-            })
-        })
-        .unwrap_or_default();
+    semver::Version::parse(&tag).ok()?;
+    let url = format!("https://github.com/zuucha-gg/ytm-desk-next/releases/tag/{}", val["tag_name"].as_str()?);
+    let download_url = val["assets"].as_array()
+        .and_then(|assets| crate::update_verify::signed_asset(assets, &tag))
+        .unwrap_or_default().to_owned();
     let notes = val["body"].as_str().unwrap_or("").chars().take(1000).collect();
-    let has_update = is_newer_version(&tag, current)
-        || (force_preview_available && is_prerelease && !tag.eq_ignore_ascii_case(current));
+    let has_update = crate::update_verify::newer(&tag, current);
     Some(UpdateCheckResult {
         current_version: current.to_owned(),
         latest_version: tag,
@@ -412,7 +363,7 @@ pub async fn check_app_update(
                         .collect();
                     // 1. Prefer any strictly higher SemVer release from /releases
                     for rel in &eligible {
-                        if let Some(parsed) = parse_release_update(rel, &current, false) {
+                        if let Some(parsed) = parse_release_update(rel, &current) {
                             if parsed.has_update {
                                 return Ok(parsed);
                             }
@@ -427,7 +378,7 @@ pub async fn check_app_update(
                     {
                         if lr.status().is_success() {
                             if let Ok(val) = lr.body_mut().read_json::<serde_json::Value>() {
-                                if let Some(parsed) = parse_release_update(&val, &current, false) {
+                                if let Some(parsed) = parse_release_update(&val, &current) {
                                     if parsed.has_update {
                                         return Ok(parsed);
                                     }
@@ -435,19 +386,8 @@ pub async fn check_app_update(
                             }
                         }
                     }
-                    // 3. When Preview channel is enabled, surface the newest pre-release build
-                    if include_pre {
-                        if let Some(pre) = eligible
-                            .iter()
-                            .find(|v| v["prerelease"].as_bool().unwrap_or(false))
-                        {
-                            if let Some(parsed) = parse_release_update(pre, &current, true) {
-                                return Ok(parsed);
-                            }
-                        }
-                    }
                     if let Some(first) = eligible.first() {
-                        if let Some(parsed) = parse_release_update(first, &current, false) {
+                        if let Some(parsed) = parse_release_update(first, &current) {
                             return Ok(parsed);
                         }
                     }
@@ -462,7 +402,7 @@ pub async fn check_app_update(
         {
             if r.status().is_success() {
                 if let Ok(val) = r.body_mut().read_json::<serde_json::Value>() {
-                    if let Some(parsed) = parse_release_update(&val, &current, false) {
+                    if let Some(parsed) = parse_release_update(&val, &current) {
                         return Ok(parsed);
                     }
                 }
@@ -487,11 +427,21 @@ pub async fn download_and_install_update(
     app: AppHandle,
     url: String,
 ) -> Result<String, String> {
+    static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
     let trimmed = url.trim().to_string();
-    if !trimmed.starts_with("https://") {
-        return Err("更新链接必须使用 HTTPS".into());
+    let version = crate::update_verify::installer_version(&trimmed)
+        .filter(|v| crate::update_verify::newer(v, env!("CARGO_PKG_VERSION")))
+        .ok_or("更新来源或版本不受信任")?.to_owned();
+    if INSTALLING.swap(true, Ordering::AcqRel) { return Err("更新正在进行中".into()); }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { INSTALLING.store(false, Ordering::Release); }
     }
-    let installer_path = tauri::async_runtime::spawn_blocking(move || {
+    let reset = Reset;
+    let app_data_for_update = app.path().app_local_data_dir().map_err(|e| e.to_string())?.join("updates");
+    let target_version = version.clone();
+    let (dir, installer_path, hash) = tauri::async_runtime::spawn_blocking(move || {
         let mut builder = ureq::Agent::config_builder()
             .timeout_global(Some(std::time::Duration::from_secs(300)));
         if let Some(proxy_url) = current_proxy() {
@@ -500,6 +450,10 @@ pub async fn download_and_install_update(
             }
         }
         let agent: ureq::Agent = builder.build().into();
+        let mut signature = agent.get(format!("{trimmed}.sig")).header("User-Agent", "YTM-Desk-Next/1.1")
+            .call().map_err(|_| "无法下载更新签名")?;
+        let signature = signature.body_mut().with_config().limit(65).read_to_vec().map_err(|_| "更新签名无效")?;
+        if signature.len() != 64 { return Err("更新签名无效".into()); }
         let mut resp = agent
             .get(&trimmed)
             .header("User-Agent", "YTM-Desk-Next/1.1")
@@ -508,25 +462,14 @@ pub async fn download_and_install_update(
         if !resp.status().is_success() {
             return Err(format!("更新服务器返回 HTTP {}", resp.status()));
         }
-        let dest = std::env::temp_dir().join("YTM-Desk-Next-Update-Setup.exe");
-        let tmp = std::env::temp_dir().join("YTM-Desk-Next-Update-Setup.part");
-        {
-            let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            let mut reader = resp.body_mut().as_reader();
-            std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
-        }
-        let head = std::fs::read(&tmp)
-            .map_err(|e| e.to_string())?;
-        if head.len() < 65_536 || &head[0..2] != b"MZ" {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("下载的安装包校验失败".into());
-        }
-        let _ = std::fs::remove_file(&dest);
-        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-        Ok::<std::path::PathBuf, String>(dest)
-    })
-    .await
-    .map_err(|_| "下载更新任务异常中止".to_string())??;
+        let base = app_data_for_update;
+        std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let dir = tempfile::Builder::new().prefix("ytm-update-").tempdir_in(base).map_err(|e| e.to_string())?;
+        let dest = dir.path().join("setup.exe");
+        let file = std::fs::File::create_new(&dest).map_err(|e| e.to_string())?;
+        let hash = crate::update_verify::verified_copy(resp.body_mut().as_reader(), file, &version, &signature)?;
+        Ok::<_, String>((dir, dest, hash))
+    }).await.map_err(|_| "下载更新任务异常中止".to_string())??;
 
     #[cfg(target_os = "windows")]
     {
@@ -536,21 +479,13 @@ pub async fn download_and_install_update(
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let pid = std::process::id();
-        let script_path = std::env::temp_dir().join("ytm-desk-next-silent-updater.ps1");
-        let ps_body = r#"param([int]$OldPid, [string]$Installer, [string]$ExePath)
-for ($i = 0; $i -lt 40; $i++) {
-  if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-Start-Process -FilePath $Installer -ArgumentList '/S' -Wait
-Start-Sleep -Milliseconds 600
-$launch = if ($ExePath -and (Test-Path $ExePath)) { $ExePath } else { Join-Path $env:LOCALAPPDATA 'YTM Desk Next\ytm-desk-next.exe' }
-if (Test-Path $launch) { Start-Process -FilePath $launch }
-Remove-Item -Force -ErrorAction SilentlyContinue $Installer, $MyInvocation.MyCommand.Path
-"#;
+        let script_path = dir.path().join("update.ps1");
+        let ps_body = include_str!("../../platform/windows/Apply-Update.ps1");
         std::fs::write(&script_path, ps_body)
             .map_err(|e| format!("无法写入自动升级脚本: {e}"))?;
-        std::process::Command::new("powershell.exe")
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("无法定位 Windows")?)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        std::process::Command::new(shell)
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
@@ -565,6 +500,10 @@ Remove-Item -Force -ErrorAction SilentlyContinue $Installer, $MyInvocation.MyCom
                 &pid.to_string(),
                 "-Installer",
                 &installer_path.to_string_lossy(),
+                "-Digest",
+                &hash,
+                "-TargetVersion",
+                &target_version,
                 "-ExePath",
                 &current_exe,
             ])
@@ -577,6 +516,8 @@ Remove-Item -Force -ErrorAction SilentlyContinue $Installer, $MyInvocation.MyCom
             .spawn()
             .map_err(|e| format!("无法启动安装程序: {e}"))?;
     }
+    let _ = dir.keep();
+    std::mem::forget(reset);
     let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(450));

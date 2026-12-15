@@ -1,10 +1,15 @@
 <script lang="ts">
-  import { ArrowDownToLine, RotateCcw } from '@lucide/svelte';
+  import { ArrowDownToLine, Keyboard, RefreshCw, RotateCcw } from '@lucide/svelte';
+  import { invoke, isTauri } from '@tauri-apps/api/core';
   import ThemePicker from '../ThemePicker.svelte';
   import Artwork from '../Artwork.svelte';
   import type { Cover } from '../artwork';
   import { appearanceDefaults, fontFamily, type Appearance } from '../appearance';
   import type { Translate } from '../i18n';
+
+  type KbBackendInfo = { id: string; name: string; connected: boolean; status: string; devices: string[]; detail: string; battery: number | null };
+  type KbRgbStatus = { connected: boolean; rhythmCapable: boolean; summary: string; backends: KbBackendInfo[] };
+  type KbRgbApplyResult = { hex: string; applied: string[]; summary: string };
 
   type Font = {id:string;name:string};
   let {theme,changeTheme,appearance,change,translate:t,zoom,changeZoom,customIcon,changeIcon,desktopBusy,
@@ -30,6 +35,98 @@
   let preview=$state<'home'|'player'>('home');
   let fontPicker:HTMLInputElement;
   const previewItem = $derived(item ?? { id: 'preview', cover: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg' });
+
+  let kbEnabled = $state(typeof localStorage !== 'undefined' && localStorage.getItem('ytm-kb-rgb') === '1');
+  let kbRhythm = $state(typeof localStorage !== 'undefined' && localStorage.getItem('ytm-kb-rhythm') === '1');
+  let kbRhythmStyle = $state(typeof localStorage !== 'undefined' ? (localStorage.getItem('ytm-kb-rhythm-style') || 'cover_pulse') : 'cover_pulse');
+  let kbProvider = $state(typeof localStorage !== 'undefined' ? (localStorage.getItem('ytm-kb-provider') === 'bycombo' ? 'auto' : (localStorage.getItem('ytm-kb-provider') || 'auto')) : 'auto');
+  let kbOpenRgbAddr = $state(typeof localStorage !== 'undefined' ? (localStorage.getItem('ytm-kb-openrgb-addr') || '127.0.0.1:6742') : '127.0.0.1:6742');
+  let kbStatus = $state<KbRgbStatus | null>(null);
+  let kbBusy = $state(false);
+  let kbNotice = $state('');
+  const kbTestColors = [
+    { name: '红', hex: '#FF2D2D', rgb: [255, 45, 45] },
+    { name: '黄', hex: '#FFD000', rgb: [255, 208, 0] },
+    { name: '绿', hex: '#00E676', rgb: [0, 230, 118] },
+    { name: '青', hex: '#00E5FF', rgb: [0, 229, 255] },
+    { name: '蓝', hex: '#2979FF', rgb: [41, 121, 255] },
+    { name: '紫', hex: '#D500F9', rgb: [213, 0, 249] },
+    { name: '白', hex: '#FFFFFF', rgb: [255, 255, 255] },
+  ] as const;
+
+  async function refreshKbRgb() {
+    if (!isTauri()) return;
+    kbBusy = true;
+    try {
+      kbStatus = await invoke<KbRgbStatus>('keyboard_rgb_status', {
+        provider: kbProvider,
+        openrgbAddr: kbOpenRgbAddr,
+      });
+    } catch (e) {
+      kbNotice = String(e);
+    } finally {
+      kbBusy = false;
+    }
+  }
+
+  function toggleKbRgb(next: boolean) {
+    kbEnabled = next;
+    try {
+      localStorage.setItem('ytm-kb-rgb', next ? '1' : '0');
+      localStorage.removeItem('ytm-kg98-rgb');
+    } catch {}
+    window.dispatchEvent(new CustomEvent('ytm-kb-rgb-toggle', { detail: next }));
+    if (next) void refreshKbRgb();
+  }
+
+  function changeKbProvider(next: string) {
+    kbProvider = next;
+    try { localStorage.setItem('ytm-kb-provider', next); } catch {}
+    window.dispatchEvent(new CustomEvent('ytm-kb-rhythm-change'));
+    void refreshKbRgb();
+  }
+
+  function toggleKbRhythm(next: boolean) {
+    kbRhythm = next;
+    try { localStorage.setItem('ytm-kb-rhythm', next ? '1' : '0'); } catch {}
+    window.dispatchEvent(new CustomEvent('ytm-kb-rhythm-change'));
+  }
+
+  function changeKbRhythmStyle(next: string) {
+    kbRhythmStyle = next;
+    try { localStorage.setItem('ytm-kb-rhythm-style', next); } catch {}
+    window.dispatchEvent(new CustomEvent('ytm-kb-rhythm-change'));
+  }
+
+  function changeKbOpenRgbAddr(next: string) {
+    kbOpenRgbAddr = next;
+    try { localStorage.setItem('ytm-kb-openrgb-addr', next.trim() || '127.0.0.1:6742'); } catch {}
+  }
+
+  async function testKbColor(r: number, g: number, b: number, label: string) {
+    if (!isTauri() || kbBusy) return;
+    kbBusy = true;
+    kbNotice = t(`正在向键盘下发「${t(label)}」...`);
+    try {
+      const res = await invoke<KbRgbApplyResult>('keyboard_rgb_set_color', {
+        r,
+        g,
+        b,
+        provider: kbProvider,
+        openrgbAddr: kbOpenRgbAddr,
+      });
+      kbNotice = t(res.summary);
+      void refreshKbRgb();
+    } catch (e) {
+      kbNotice = t(String(e));
+    } finally {
+      kbBusy = false;
+    }
+  }
+
+  $effect(() => {
+    if (isTauri()) void refreshKbRgb();
+  });
 
   function reset() { change({...appearanceDefaults}); if (zoom!==100) changeZoom(100); }
 </script>
@@ -153,6 +250,96 @@
       <label class="setting-row"><strong>{t('时钟格式')}</strong><select value={appearance.clockFormat} onchange={e=>change({...appearance,clockFormat:e.currentTarget.value as Appearance['clockFormat']})}>
         <option value="system">{t('跟随系统')}</option><option value="12">12 h</option><option value="24">24 h</option></select></label>
     {/if}
+
+    {#if isTauri()}
+      <h3 class="settings-group-title"><Keyboard size={15}/> {t('键盘联动')}</h3>
+      <div class="setting-row kb-status-row">
+        <span>
+          <strong>{kbStatus?.connected ? t('已连接可控键盘') : t('等待键盘服务就绪')}</strong>
+          <small>{kbStatus ? t(kbStatus.summary) : t('支持 OpenRGB（罗技/海盗船/ROG/微星/Keychron/Wooting 等）、雷蛇雷云与赛睿 GG。')}</small>
+        </span>
+        <button class="pill" disabled={kbBusy} onclick={refreshKbRgb}><RefreshCw size={13}/> {t('刷新')}</button>
+      </div>
+      {#if kbStatus?.backends?.length}
+        <div class="kb-backends">
+          {#each kbStatus.backends as b}
+            <div class="kb-chip" class:ready={b.connected} title={t(b.detail)}>
+              <i class="kb-dot"></i>
+              <span>{t(b.name)}{#if b.devices.length} · {b.devices[0]}{/if}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      <label class="setting-row">
+        <span>
+          <strong>{t('切歌自动同步专辑封面色')}</strong>
+          <small>{t('切歌时自动提取高饱和专辑主色同步至键盘背光与灯带。')}</small>
+        </span>
+        <input type="checkbox" checked={kbEnabled} onchange={e => toggleKbRgb(e.currentTarget.checked)} />
+      </label>
+      <label class="setting-row">
+        <span>
+          <strong>{t('随音乐实时律动（22 FPS）')}</strong>
+          <small>{t('基于系统 48 段实时频谱驱动 OpenRGB / 雷蛇 Chroma / 赛睿 GG 键盘与灯带律动。')}</small>
+        </span>
+        <input type="checkbox" checked={kbRhythm} onchange={e => toggleKbRhythm(e.currentTarget.checked)} />
+      </label>
+      {#if kbRhythm}
+        <label class="setting-row">
+          <span><strong>{t('律动灯效风格')}</strong><small>{t('选择键盘跟随音频频谱的动态效果。')}</small></span>
+          <select value={kbRhythmStyle} onchange={e => changeKbRhythmStyle(e.currentTarget.value)}>
+            <option value="cover_pulse">{t('封面色脉冲（随鼓点呼吸）')}</option>
+            <option value="spectrum_wave">{t('全键频谱波浪（逐键跳动）')}</option>
+            <option value="rainbow_beat">{t('霓虹节拍（频谱变色）')}</option>
+          </select>
+        </label>
+      {/if}
+      <label class="setting-row">
+        <span>
+          <strong>{t('联动协议 / 品牌引擎')}</strong>
+          <small>{t('选择「自动探测」可同时兼容 OpenRGB、雷蛇雷云与赛睿 GG。')}</small>
+        </span>
+        <select value={kbProvider} onchange={e => changeKbProvider(e.currentTarget.value)}>
+          <option value="auto">{t('自动探测全部主流品牌（推荐）')}</option>
+          <option value="openrgb">{t('OpenRGB 通用（罗技 / 海盗船 / ROG / 微星 / Keychron / Wooting 等）')}</option>
+          <option value="razer">{t('雷蛇 Razer Chroma（雷云 Synapse）')}</option>
+          <option value="steelseries">{t('赛睿 SteelSeries GG（GameSense）')}</option>
+        </select>
+      </label>
+      {#if kbProvider === 'auto' || kbProvider === 'openrgb'}
+        <label class="setting-row">
+          <span>
+            <strong>{t('OpenRGB SDK 地址')}</strong>
+            <small>{t('在 OpenRGB 中点击「SDK Server → Start Server」即可连接，默认 127.0.0.1:6742。')}</small>
+          </span>
+          <input
+            type="text"
+            value={kbOpenRgbAddr}
+            placeholder="127.0.0.1:6742"
+            onchange={e => { changeKbOpenRgbAddr(e.currentTarget.value); void refreshKbRgb(); }}
+          />
+        </label>
+      {/if}
+      <div class="setting-row color-row">
+        <span><strong>{t('快速试色')}</strong><small>{t('点击色块立即向已连接键盘下发灯色测试联动效果。')}</small></span>
+        <div class="swatches">
+          {#each kbTestColors as c}
+            <button
+              type="button"
+              class="swatch"
+              style:background={c.hex}
+              title={t(c.name)}
+              disabled={kbBusy}
+              onclick={() => testKbColor(c.rgb[0], c.rgb[1], c.rgb[2], c.name)}
+            ></button>
+          {/each}
+          <button type="button" class="pill" disabled={kbBusy} onclick={() => { kbNotice = t('正在同步当前歌曲封面色...'); window.dispatchEvent(new CustomEvent('ytm-kb-rgb-sync-now')); }}>{t('同步当前封面')}</button>
+        </div>
+      </div>
+      {#if kbNotice}
+        <p class="settings-message">{kbNotice}</p>
+      {/if}
+    {/if}
   </div>
 
   <aside class="appearance-preview" aria-label={t('外观预览')}>
@@ -213,5 +400,10 @@
   .mock-now{display:grid;justify-items:center;gap:3px;padding:7px;background:var(--background)}
   .mock-now.cover-lit,.classic .mock-now{background:radial-gradient(ellipse at top,var(--theme-glow),var(--background))}
   .mock-cover{width:44px}.mock-lyric{color:var(--accent);font-size:.9em}
+  .kb-backends{display:flex;flex-wrap:wrap;gap:6px;margin:-2px 0 8px}
+  .kb-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:12px;border:1px solid var(--border);background:var(--surface);color:var(--muted)}
+  .kb-chip.ready{border-color:color-mix(in srgb,var(--accent) 55%,var(--border));color:var(--ink)}
+  .kb-dot{width:7px;height:7px;border-radius:50%;background:var(--muted);opacity:.5}
+  .kb-chip.ready .kb-dot{background:#22c55e;opacity:1}
   @media(max-width:940px){.appearance-layout{display:flex;flex-direction:column;gap:12px}.appearance-preview{order:-1;position:static;width:100%;max-width:430px}.appearance-controls{width:100%}}
 </style>

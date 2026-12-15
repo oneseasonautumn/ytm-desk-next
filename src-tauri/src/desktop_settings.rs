@@ -544,3 +544,177 @@ pub(crate) async fn artwork_accent(cover: String, light: bool) -> Result<Option<
     .await
     .map_err(|_| "取色任务已停止")?
 }
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub is_current: bool,
+}
+
+#[derive(Clone)]
+struct SavedMainBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+static SAVED_IMMERSIVE_BOUNDS: std::sync::Mutex<Option<SavedMainBounds>> =
+    std::sync::Mutex::new(None);
+static SUPPRESSED_WIDGETS: std::sync::Mutex<(bool, bool)> = std::sync::Mutex::new((false, false));
+
+#[tauri::command]
+pub(crate) fn list_monitors(app: AppHandle) -> Result<Vec<MonitorInfo>, String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(Vec::new());
+    };
+    let current = win.current_monitor().ok().flatten();
+    let cur_pos = current.as_ref().map(|m| (m.position().x, m.position().y));
+    let monitors = win.available_monitors().map_err(|e| e.to_string())?;
+    Ok(monitors
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let pos = m.position();
+            let size = m.size();
+            let name = m
+                .name()
+                .map(|s| s.to_owned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("显示器 {}", idx + 1));
+            MonitorInfo {
+                index: idx,
+                name,
+                width: size.width,
+                height: size.height,
+                x: pos.x,
+                y: pos.y,
+                is_current: cur_pos == Some((pos.x, pos.y)),
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub(crate) fn immersive_display_mode(
+    app: AppHandle,
+    monitor_index: Option<usize>,
+    fullscreen: bool,
+) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    if monitor_index.is_some() || fullscreen {
+        if let Ok(mut saved) = SAVED_IMMERSIVE_BOUNDS.lock() {
+            if saved.is_none() {
+                if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+                    *saved = Some(SavedMainBounds {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                        maximized: win.is_maximized().unwrap_or(false),
+                    });
+                }
+            }
+        }
+        if let Some(idx) = monitor_index {
+            let monitors = win.available_monitors().map_err(|e| e.to_string())?;
+            if let Some(target) = monitors.get(idx) {
+                let _ = win.set_fullscreen(false);
+                if win.is_maximized().unwrap_or(false) {
+                    let _ = win.unmaximize();
+                }
+                let pos = target.position();
+                let size = target.size();
+                let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                    pos.x, pos.y,
+                )));
+                let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                    size.width,
+                    size.height,
+                )));
+            }
+        }
+        let _ = win.set_fullscreen(fullscreen);
+        if !fullscreen {
+            let _ = win.maximize();
+        }
+    } else {
+        let _ = win.set_fullscreen(false);
+        let prev = SAVED_IMMERSIVE_BOUNDS
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take());
+        if let Some(b) = prev {
+            if win.is_maximized().unwrap_or(false) && !b.maximized {
+                let _ = win.unmaximize();
+            }
+            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                b.x, b.y,
+            )));
+            let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                b.width,
+                b.height,
+            )));
+            if b.maximized {
+                let _ = win.maximize();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn set_floating_widgets_suppressed(app: AppHandle, suppressed: bool) {
+    if suppressed {
+        let overlay_vis = app
+            .get_webview_window("overlay")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let widget_vis = app
+            .get_webview_window("now-widget")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        if let Ok(mut slot) = SUPPRESSED_WIDGETS.lock() {
+            slot.0 = slot.0 || overlay_vis;
+            slot.1 = slot.1 || widget_vis;
+        }
+        if overlay_vis {
+            if let Some(w) = app.get_webview_window("overlay") {
+                let _ = w.hide();
+            }
+        }
+        if widget_vis {
+            if let Some(w) = app.get_webview_window("now-widget") {
+                let _ = w.hide();
+            }
+        }
+    } else {
+        let (restore_overlay, restore_widget) = SUPPRESSED_WIDGETS
+            .lock()
+            .map(|mut slot| {
+                let cur = *slot;
+                *slot = (false, false);
+                cur
+            })
+            .unwrap_or((false, false));
+        if restore_overlay {
+            if let Some(w) = app.get_webview_window("overlay") {
+                let _ = w.show();
+            }
+        }
+        if restore_widget {
+            if let Some(w) = app.get_webview_window("now-widget") {
+                let _ = w.show();
+            }
+        }
+    }
+}

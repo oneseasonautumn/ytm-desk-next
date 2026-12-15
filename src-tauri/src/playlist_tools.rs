@@ -71,9 +71,11 @@ fn extract_spotify_playlist_id(url: &str) -> Option<String> {
     }
 }
 
+const MAX_IMPORT_TRACKS: usize = 1000;
+
 fn fetch_netease(agent: &ureq::Agent, id: &str) -> Result<ExternalPlaylistResult, String> {
     let urls = [
-        format!("https://music.163.com/api/v6/playlist/detail?id={id}&n=200"),
+        format!("https://music.163.com/api/v6/playlist/detail?id={id}&n=1000"),
         format!("https://music.163.com/api/playlist/detail?id={id}"),
     ];
     for url in urls {
@@ -92,7 +94,7 @@ fn fetch_netease(agent: &ureq::Agent, id: &str) -> Result<ExternalPlaylistResult
                     let name = pl["name"].as_str().unwrap_or("网易云歌单").to_string();
                     let mut tracks = Vec::new();
                     if let Some(arr) = pl["tracks"].as_array() {
-                        for row in arr.iter().take(200) {
+                        for row in arr.iter().take(MAX_IMPORT_TRACKS) {
                             let title = row["name"].as_str().unwrap_or("").trim().to_string();
                             if title.is_empty() {
                                 continue;
@@ -145,7 +147,7 @@ fn fetch_qq_music(agent: &ureq::Agent, id: &str) -> Result<ExternalPlaylistResul
     let name = cd["dissname"].as_str().unwrap_or("QQ 音乐歌单").to_string();
     let mut tracks = Vec::new();
     if let Some(arr) = cd["songlist"].as_array() {
-        for row in arr.iter().take(200) {
+        for row in arr.iter().take(MAX_IMPORT_TRACKS) {
             let title = row["songname"]
                 .as_str()
                 .or_else(|| row["name"].as_str())
@@ -177,6 +179,115 @@ fn fetch_qq_music(agent: &ureq::Agent, id: &str) -> Result<ExternalPlaylistResul
     })
 }
 
+fn extract_spotify_embed_token(html: &str) -> Option<String> {
+    let key = "\"accessToken\":\"";
+    let start = html.find(key)? + key.len();
+    let end = html[start..].find('"')? + start;
+    let tok = html[start..end].trim();
+    if tok.len() >= 20 {
+        Some(tok.to_string())
+    } else {
+        None
+    }
+}
+
+fn fetch_spotify_pathfinder(
+    agent: &ureq::Agent,
+    id: &str,
+    token: &str,
+) -> Option<(String, Vec<ExternalTrackItem>)> {
+    let mut name = String::new();
+    let mut tracks = Vec::new();
+    let mut offset = 0usize;
+    let page_size = 100usize;
+    let mut total_count = usize::MAX;
+
+    while tracks.len() < MAX_IMPORT_TRACKS && offset < total_count {
+        let limit = page_size.min(MAX_IMPORT_TRACKS - tracks.len());
+        let body = serde_json::json!({
+            "variables": {
+                "uri": format!("spotify:playlist:{id}"),
+                "offset": offset,
+                "limit": limit
+            },
+            "operationName": "fetchPlaylist",
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": "b39f62e9b566aa849b1780927de1450f47e02c54abf1e66e513f96e849591e41"
+                }
+            }
+        });
+        let mut resp = agent
+            .post("https://api-partner.spotify.com/pathfinder/v1/query")
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .send_json(&body)
+            .ok()?;
+        if !resp.status().is_success() {
+            break;
+        }
+        let val: serde_json::Value = resp.body_mut().read_json().ok()?;
+        let pl = &val["data"]["playlistV2"];
+        if name.is_empty() {
+            if let Some(n) = pl["name"].as_str() {
+                if !n.trim().is_empty() {
+                    name = n.trim().to_string();
+                }
+            }
+        }
+        let content = &pl["content"];
+        if let Some(tc) = content["totalCount"].as_u64() {
+            total_count = (tc as usize).min(MAX_IMPORT_TRACKS);
+        }
+        let Some(items) = content["items"].as_array() else {
+            break;
+        };
+        if items.is_empty() {
+            break;
+        }
+        for item in items {
+            let data = &item["itemV2"]["data"];
+            let title = data["name"].as_str().unwrap_or("").trim().to_string();
+            if title.is_empty() {
+                continue;
+            }
+            let artist = data["artists"]["items"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a["profile"]["name"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                })
+                .unwrap_or_default();
+            tracks.push(ExternalTrackItem { title, artist });
+            if tracks.len() >= MAX_IMPORT_TRACKS {
+                break;
+            }
+        }
+        offset += items.len();
+        if items.len() < limit {
+            break;
+        }
+    }
+
+    if tracks.is_empty() {
+        None
+    } else {
+        Some((
+            if name.is_empty() {
+                "Spotify Playlist".to_string()
+            } else {
+                name
+            },
+            tracks,
+        ))
+    }
+}
+
 fn fetch_spotify(agent: &ureq::Agent, id: &str) -> Result<ExternalPlaylistResult, String> {
     let url = format!("https://open.spotify.com/embed/playlist/{id}");
     let mut resp = agent
@@ -188,6 +299,19 @@ fn fetch_spotify(agent: &ureq::Agent, id: &str) -> Result<ExternalPlaylistResult
         .body_mut()
         .read_to_string()
         .map_err(|_| "读取 Spotify 页面失败".to_string())?;
+
+    // Prefer Spotify Pathfinder GraphQL pagination (supports up to 1000 tracks without login)
+    if let Some(token) = extract_spotify_embed_token(&html) {
+        if let Some((name, tracks)) = fetch_spotify_pathfinder(agent, id, &token) {
+            return Ok(ExternalPlaylistResult {
+                source: "Spotify".into(),
+                name,
+                tracks,
+            });
+        }
+    }
+
+    // Fallback to Embed __NEXT_DATA__ (first 100 tracks)
     let marker = r#"<script id="__NEXT_DATA__" type="application/json">"#;
     let start = html
         .find(marker)
@@ -207,7 +331,7 @@ fn fetch_spotify(agent: &ureq::Agent, id: &str) -> Result<ExternalPlaylistResult
         .to_string();
     let mut tracks = Vec::new();
     if let Some(arr) = entity["trackList"].as_array() {
-        for row in arr.iter().take(200) {
+        for row in arr.iter().take(MAX_IMPORT_TRACKS) {
             let title = row["title"].as_str().unwrap_or("").trim().to_string();
             let artist = row["subtitle"].as_str().unwrap_or("").trim().to_string();
             if !title.is_empty() {
@@ -253,7 +377,7 @@ fn fetch_apple_music(agent: &ureq::Agent, url: &str) -> Result<ExternalPlaylistR
                 }
             }
             if let Some(arr) = val["track"].as_array() {
-                for row in arr.iter().take(200) {
+                for row in arr.iter().take(MAX_IMPORT_TRACKS) {
                     let title = row["name"].as_str().unwrap_or("").trim().to_string();
                     let artist = row["byArtist"]
                         .as_array()

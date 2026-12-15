@@ -394,7 +394,7 @@ impl Session {
             value.speed,
             value.pitch,
             u8::from(value.vocal_removal),
-            u8::from(value.loudness_normalization),
+            if value.loudness_normalization { value.loudness_target.unsigned_abs() } else { 0 },
             u8::from(value.silence_trim)
         ))
     }
@@ -640,13 +640,19 @@ pub async fn set_audio_output(
         exclusive,
     };
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
-    crate::resume::Store::new(dir).set_audio_output(&cfg)?;
-    let _ = playback
+    if cfg.device.len() > 512 || cfg.device.chars().any(char::is_control) { return Err("无效输出设备".into()); }
+    let store = crate::resume::Store::new(dir);
+    let old = store.audio_output();
+    playback
         .request(crate::playback::Command::AudioOutput(
             cfg.device.clone(),
             cfg.exclusive,
         ))
-        .await;
+        .await?;
+    if let Err(error) = store.set_audio_output(&cfg) {
+        let _ = playback.request(crate::playback::Command::AudioOutput(old.device, old.exclusive)).await;
+        return Err(error);
+    }
     Ok(cfg)
 }
 

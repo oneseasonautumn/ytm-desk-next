@@ -359,26 +359,33 @@ pub(crate) async fn remote_transfer_to_remote(
 ) -> Result<Value, String> {
     let playback = app.state::<Playback>().inner().clone();
     let snap = playback.request(Command::Snapshot).await?;
-    let song = snap.current_song.ok_or("当前没有正在播放的本地歌曲")?;
+    let song = snap.current_song.as_ref().ok_or("当前没有正在播放的本地歌曲")?;
     if !valid_id(&song.id) {
         return Err("当前曲目仅限本地文件，无法流转到远程设备".into());
     }
     let position_ms = (snap.position.max(0.0) * 1000.0).round() as u64;
     let (input, _, _, rpc_pending, rpc_seq) = ensure_bridge(&app, &phone)?;
     let song_id = song.id.clone();
+    let queue = queue_context(&snap);
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let status = call_rpc(&input, &rpc_pending, &rpc_seq, "command", json!({"action":"status"}), Duration::from_secs(8))?;
+        let mut payload = json!({"action":"receive","id":song_id,"value":position_ms});
+        if status["handoffQueue"] == true { payload["context"] = json!(queue.to_string()); }
         call_rpc(
             &input,
             &rpc_pending,
             &rpc_seq,
             "command",
-            json!({"action": "receive", "id": song_id, "value": position_ms}),
+            payload,
             Duration::from_secs(38),
         )
     })
     .await
     .map_err(|e| e.to_string())??;
-    let _ = playback.request(Command::Pause).await;
+    if result["id"] != song.id || result["playing"] != true { return Err("接收端尚未开始播放".into()); }
+    if playback.request(Command::Snapshot).await?.current_song.as_ref().map(|s| &s.id) == Some(&song.id) {
+        playback.request(Command::Pause).await?;
+    }
     Ok(result)
 }
 
@@ -411,19 +418,16 @@ pub(crate) async fn remote_transfer_to_pc(
         .ok_or("远程设备当前没有可接力的在线歌曲")?
         .to_owned();
     let pos_ms = remote["positionMs"].as_u64().unwrap_or(0);
-    let title = remote["title"].as_str().unwrap_or("").to_owned();
-    let artist = remote["artist"].as_str().unwrap_or("").to_owned();
-
-    let mut song = lookup_song(id.clone()).await;
-    if !title.is_empty() && (song.title.is_empty() || song.title == id) {
-        song.title = title;
-    }
-    if !artist.is_empty() && song.detail.is_empty() {
-        song.detail = artist;
-    }
-
+    let queue = {
+        let (link, pending, seq) = (input.clone(), rpc_pending.clone(), rpc_seq.clone());
+        tauri::async_runtime::spawn_blocking(move || call_rpc(&link,&pending,&seq,"command",json!({"action":"queue"}),Duration::from_secs(6)))
+            .await.ok().and_then(Result::ok).unwrap_or_default()
+    };
     let playback = app.state::<Playback>().inner().clone();
-    let snap = play_song(app.clone(), song, playback.clone()).await?;
+    let snap = receive_song(&app, &id, &queue).await?;
+    if !snap.playing || snap.current_song.as_ref().map(|s| &s.id) != Some(&id) {
+        return Err("电脑尚未开始播放".into());
+    }
     if pos_ms > 0 {
         let _ = playback.request(Command::Seek(pos_ms as f64 / 1000.0)).await;
     }
@@ -441,9 +445,54 @@ pub(crate) async fn remote_transfer_to_pc(
     Ok(state(&snap))
 }
 
+fn queue_context(snap: &Snapshot) -> Value {
+    let first = snap.index.unwrap_or(0).saturating_sub(50);
+    let items: Vec<_> = snap.queue_songs.iter().enumerate().skip(first).take(150).filter_map(|(i,s)| {
+        let s = s.as_ref().filter(|s| valid_id(&s.id))?;
+        Some(json!({"id":s.id,"title":s.title.chars().take(120).collect::<String>(),"artist":s.detail.chars().take(100).collect::<String>(),"selected":Some(i)==snap.index}))
+    }).collect();
+    json!({"items":items})
+}
+
+fn unpack_queue(id: &str, queue: &Value) -> Option<(Vec<Song>,usize)> {
+    let rows = queue["items"].as_array()?;
+    let selected = rows.iter().position(|v| v["selected"] == true && v["id"] == id)?;
+    let mut index = None;
+    let mut tracks = vec![];
+    for (i,v) in rows.iter().enumerate().skip(selected.saturating_sub(50)).take(150) {
+        let Some(video) = v["id"].as_str().filter(|v| valid_id(v)) else { continue };
+        if selected == i { index = Some(tracks.len()); }
+        tracks.push(Song{id:video.into(),title:v["title"].as_str().unwrap_or(video).chars().take(180).collect(),
+            detail:v["artist"].as_str().unwrap_or("").chars().take(160).collect(),cover:format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg")});
+    }
+    Some((tracks,index?))
+}
+
+async fn receive_song(app: &AppHandle,id:&str, queue:&Value) -> Result<Snapshot,String> {
+    if let Some((songs,index)) = unpack_queue(id,queue) {
+        return crate::catalog::queue_collection(app.clone(),songs,QueueMode::Play,Some(index),Some(false),app.state::<Playback>()).await;
+    }
+    play_song(app.clone(),lookup_song(id.to_owned()).await,app.state::<Playback>().inner().clone()).await
+}
+
+#[test]
+fn handoff_keeps_duplicates_and_selected_index() {
+    let queue=json!({"items":[{"id":"local"},{"id":"01234567890"},{"id":"01234567890","selected":true}]});
+    assert_eq!(unpack_queue("01234567890",&queue).unwrap().1,1);
+    assert!(unpack_queue("01234567891",&queue).is_none());
+}
+
 pub(crate) fn state(snapshot: &Snapshot) -> Value {
     let song = snapshot.current_song.as_ref();
+    use std::hash::{Hash,Hasher};
+    let mut revision=std::collections::hash_map::DefaultHasher::new();
+    snapshot.queue_ids.hash(&mut revision);
+    snapshot.index.hash(&mut revision);
+    snapshot.shuffle.hash(&mut revision);
+    snapshot.repeat_one.hash(&mut revision);
+    snapshot.repeat_all.hash(&mut revision);
     json!({
+        "lyricsRevision":crate::lyrics::connect_sync::revision(),"handoffQueue":true, "queueRevision":revision.finish().to_string(), "librarySync":true,
         "id": song.map(|s| s.id.as_str()).unwrap_or_default(),
         "title": song.map(|s| s.title.as_str()).unwrap_or_default(),
         "artist": song.map(|s| s.detail.as_str()).unwrap_or_default(),
@@ -468,6 +517,19 @@ fn execute(
 ) -> Result<Option<Value>, String> {
     let playback = app.state::<Playback>().inner().clone();
     let action = event["action"].as_str().unwrap_or_default();
+    if matches!(action,"lyrics-sources"|"lyrics-select"|"lyrics-current"|"lyrics-cache-record"|"lyrics-cache-page"|"lyrics-put"|"favorites-sync") {
+        let app=app.clone();
+        let output=Arc::clone(output);
+        tauri::async_runtime::spawn_blocking(move || {
+            let request=&event["request"];
+            let response=match crate::lyrics::connect_sync::request(&app,&event) {
+                Ok(value)=>json!({"request":request,"value":value}),
+                Err(error)=>json!({"request":request,"error":error})
+            };
+            let _=self::send(&output,response);
+        });
+        return Ok(None)
+    }
     let send = |command| playback.request_blocking(command);
     let id = event["id"].as_str().filter(|id| valid_id(id));
     let value = event["value"].as_u64().unwrap_or_default();
@@ -635,15 +697,14 @@ fn execute(
         }
         "play-track" | "receive" => {
             let id = id.ok_or("无效歌曲")?.to_owned();
+            let queue = event["context"].as_str().filter(|_| action=="receive").and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default();
             let app = app.clone();
             let output = Arc::clone(output);
             let request = event["request"].clone();
             let snapshot = send(Command::Snapshot)?;
             let (signal, finished) = mpsc::channel();
             tauri::async_runtime::spawn(async move {
-                let song = lookup_song(id).await;
-                let id = song.id.clone();
-                let response = match play_song(app.clone(), song, playback.clone()).await {
+                let response = match receive_song(&app,&id,&queue).await {
                     Ok(result)
                         if result.playing
                             && result

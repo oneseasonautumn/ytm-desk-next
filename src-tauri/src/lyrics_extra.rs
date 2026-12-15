@@ -881,6 +881,7 @@ pub async fn enrich_lyrics(
 
     tauri::async_runtime::spawn_blocking(move || {
         let _ = perform_electron_migration(&app, false);
+        let mut lines = lines;
         if !ver_key.is_empty() && !video_id.is_empty() {
             if let Some(cached) = load_disk_enriched(
                 &app,
@@ -902,9 +903,17 @@ pub async fn enrich_lyrics(
                         });
                     let missing_t = translation
                         && cached.iter().any(|l| !l.text.trim().is_empty() && l.translation.trim().is_empty());
+                    // Carry text across corrections but never restore the previous source's timestamps.
+                    for (line, saved) in lines.iter_mut().zip(cached) {
+                        if translation && line.translation.is_empty() { line.translation = saved.translation; }
+                        if romanization && line.romanization.is_empty() {
+                            line.romanization = saved.romanization;
+                            if line.time == saved.time { line.romanization_words = saved.romanization_words; }
+                        }
+                    }
                     if !missing_r && !missing_t {
                         return Ok(EnrichResult {
-                            lines: cached,
+                            lines,
                             sources: vec!["本地缓存".into()],
                             note: "已从本地缓存秒加载译文与罗马音".into(),
                             error: String::new(),
@@ -1079,7 +1088,7 @@ pub async fn enrich_lyrics(
                     .filter_map(|t| {
                         let need = &needs_map[t];
                         let row = resolved.get(t);
-                        let miss_t = need.need_t && !row.is_some_and(|r| r.translation_done);
+                        let miss_t = need.need_t && !row.is_some_and(|r| r.translation_done && !r.translation.trim().is_empty());
                         let miss_r = need.need_r && !row.is_some_and(|r| is_good_romanization(&r.romanization, t));
                         (miss_t || miss_r).then(|| (t.clone(), miss_t, miss_r))
                     })
@@ -1109,7 +1118,7 @@ pub async fn enrich_lyrics(
                                             break;
                                         };
                                         let tr = if want_t {
-                                            google_translate_line(&w_agent, &text, &lang_code).ok()
+                                            google_translate_line(&w_agent, &text, &lang_code).ok().filter(|line| !line.trim().is_empty())
                                         } else {
                                             None
                                         };

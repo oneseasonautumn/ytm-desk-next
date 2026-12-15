@@ -401,7 +401,7 @@
         title={t('复位所有频段增益')}
         onclick={resetBands}
       >
-        平直复位
+        {t('平直复位')}
       </button>
     </div>
 

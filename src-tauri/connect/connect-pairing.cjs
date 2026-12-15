@@ -83,7 +83,7 @@ function createPairing(record, save, confirm, onResult = () => {}) {
 }
 
 async function advertise(pairing, httpPort) {
-  const socket = dgram.createSocket('udp4');
+  const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   socket.on('message', (packet, source) => {
     if (!privateIp(source.address) || packet.length !== 44) return;
     const query = packet.toString('ascii');

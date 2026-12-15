@@ -55,16 +55,29 @@ async function discover(selfHostId = '', timeoutMs = 1400) {
   const hosts = new Map();
   const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 
+  const sendBurst = () => {
+    for (const target of broadcastTargets()) {
+      try { socket.send(query, DISCOVERY_PORT, target, () => {}); } catch {}
+    }
+  };
+
   await new Promise((resolve, reject) => {
     socket.once('error', reject);
     socket.bind(0, '0.0.0.0', () => {
       socket.setBroadcast(true);
-      for (const target of broadcastTargets()) {
-        socket.send(query, DISCOVERY_PORT, target, () => {});
-      }
+      sendBurst();
       resolve();
     });
   });
+  socket.on('error', () => {});
+
+  const retryTimers = [];
+  if (timeoutMs >= 700) {
+    retryTimers.push(setTimeout(sendBurst, 320));
+  }
+  if (timeoutMs >= 1100) {
+    retryTimers.push(setTimeout(sendBurst, 720));
+  }
 
   socket.on('message', (packet, source) => {
     if (!privateIp(source.address) || packet.length > 1024) return;
@@ -97,6 +110,7 @@ async function discover(selfHostId = '', timeoutMs = 1400) {
   });
 
   await new Promise(resolve => setTimeout(resolve, timeoutMs));
+  for (const t of retryTimers) clearTimeout(t);
   try {
     socket.close();
   } catch {}
@@ -106,6 +120,17 @@ async function discover(selfHostId = '', timeoutMs = 1400) {
 function post(address, path, body, timeoutMs, peer = null, maxBytes = 131072) {
   const { ip, port } = validateHostAddress(address);
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishOk = val => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const finishErr = err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const headers = {
       Connection: 'close',
       'Content-Type': peer ? 'application/octet-stream' : 'application/json',
@@ -121,26 +146,31 @@ function post(address, path, body, timeoutMs, peer = null, maxBytes = 131072) {
           total += chunk.length;
           if (total > maxBytes) {
             req.destroy();
-            reject(Error('Response too large'));
+            finishErr(Error('Response too large'));
             return;
           }
           chunks.push(chunk);
+        });
+        res.on('error', finishErr);
+        res.on('aborted', () => finishErr(Error('Remote device closed connection unexpectedly')));
+        res.on('close', () => {
+          if (!res.complete) finishErr(Error('Remote response truncated'));
         });
         res.on('end', () => {
           if (res.statusCode !== 200) {
             const err = Error(`HTTP ${res.statusCode}`);
             err.status = res.statusCode;
-            reject(err);
+            finishErr(err);
             return;
           }
-          resolve(Buffer.concat(chunks));
+          finishOk(Buffer.concat(chunks));
         });
       }
     );
     req.on('timeout', () => {
       req.destroy(Error('Remote device request timed out'));
     });
-    req.on('error', reject);
+    req.on('error', finishErr);
     req.write(body);
     req.end();
   });
@@ -206,7 +236,7 @@ async function command(host, binding, action, id = undefined, value = undefined,
   const packet = Buffer.concat([nonce, cipher.update(JSON.stringify(payload)), cipher.final(), cipher.getAuthTag()]);
 
   const timeoutMs = action === 'status' || action === 'queue' ? 8000 : 35000;
-  const maxBytes = action === 'lyrics-current' ? 6_100_000 : 262144;
+  const maxBytes = action === 'lyrics-current' ? 6_100_000 : action === 'queue' ? 2097152 : 262144;
   const raw = await post(host.address, '/connect/v1', packet, timeoutMs, binding.peer, maxBytes);
   if (raw.length < 29) throw Error('Invalid remote response');
 

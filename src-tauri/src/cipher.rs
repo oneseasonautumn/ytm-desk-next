@@ -36,7 +36,7 @@ struct CipherState {
     player_id: Option<String>,
     player_id_at: Option<Instant>,
     configs: HashMap<String, (String, String, u64)>,
-    configs_at: Option<Instant>,
+    retry_at: Option<Instant>,
     patched_scripts: HashMap<String, PathBuf>,
 }
 
@@ -198,70 +198,35 @@ fn parse_player_configs(json_text: &str) -> HashMap<String, (String, String, u64
     out
 }
 
-fn refresh_configs(
-    app: Option<&AppHandle>,
-    agent: &ureq::Agent,
-    force: bool,
-) -> HashMap<String, (String, String, u64)> {
+// Only the updater takes this lock. Readers can use the last complete pair throughout a refresh.
+static CONFIG_REFRESH: Mutex<()> = Mutex::new(());
+
+fn load_startup_pair(app: &AppHandle) -> Option<PlayerConfig> {
+    let _guard = CONFIG_REFRESH.lock().ok()?;
+    if let Some(cfg) = cached_player_config() { return Some(cfg); }
+    let id = load_disk_player_id(Some(app))?;
+    let configs = load_disk_configs(Some(app));
+    configs.get(&id)?;
     {
-        if let Ok(guard) = state().lock() {
-            let fresh = guard
-                .configs_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(if force { 300 } else { 6 * 3600 }));
-            if fresh && !guard.configs.is_empty() {
-                return guard.configs.clone();
-            }
-        }
+        let mut cache = state().lock().ok()?;
+        cache.configs = configs;
+        cache.player_id = Some(id);
     }
-    if !force {
-        let disk = load_disk_configs(app);
-        if !disk.is_empty() {
-            if let Ok(mut guard) = state().lock() {
-                guard.configs = disk.clone();
-                guard.configs_at = Some(Instant::now());
-            }
-            return disk;
-        }
-    }
-    let mut merged = HashMap::new();
-    for url in PLAYER_CONFIG_URLS {
-        if let Ok(mut resp) = agent
-            .get(url)
-            .header("User-Agent", "ytm-desk-next/0.10")
-            .call()
-        {
-            if resp.status().as_u16() == 200 {
-                if let Ok(text) = resp
-                    .body_mut()
-                    .with_config()
-                    .limit(1024 * 1024)
-                    .read_to_string()
-                {
-                    for (k, v) in parse_player_configs(&text) {
-                        merged.entry(k).or_insert(v);
-                    }
-                }
-            }
-        }
-    }
-    if !merged.is_empty() {
-        save_disk_configs(app, &merged);
-    }
-    if let Ok(mut guard) = state().lock() {
-        if !merged.is_empty() {
-            guard.configs = merged.clone();
-        }
-        guard.configs_at = Some(Instant::now());
-        return guard.configs.clone();
-    }
-    merged
+    cached_player_config()
 }
 
 pub(crate) fn warm_async(app: AppHandle) {
     std::thread::spawn(move || {
+        let disk = load_startup_pair(&app);
+        if let Some(cfg) = disk.clone() {
+            let handle = app.clone();
+            std::thread::spawn(move || { let _ = ensure_patched_script(&handle, &cfg); });
+        }
         let agent = cipher_agent();
         if let Some(cfg) = current_player_config_with_app(Some(&app), &agent) {
-            let _ = ensure_patched_script(&app, &cfg);
+            if disk.as_ref().is_none_or(|old| old.player_id != cfg.player_id || old.sts != cfg.sts) {
+                let _ = ensure_patched_script(&app, &cfg);
+            }
         }
     });
 }
@@ -283,54 +248,71 @@ pub(crate) fn current_player_config_with_app(
     app: Option<&AppHandle>,
     agent: &ureq::Agent,
 ) -> Option<PlayerConfig> {
-    let player_id = {
-        let cached = state().lock().ok().and_then(|g| {
-            let valid = g
-                .player_id_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(1800));
-            valid.then(|| g.player_id.clone()).flatten()
-        });
-        if let Some(id) = cached {
-            id
-        } else {
-            let fetched = agent
-                .get(IFRAME_API_URL)
-                .header("User-Agent", "Mozilla/5.0")
-                .call()
-                .ok()
-                .and_then(|mut r| {
-                    r.body_mut()
-                        .with_config()
-                        .limit(512 * 1024)
-                        .read_to_string()
-                        .ok()
-                })
-                .and_then(|body| extract_player_id(&body))
-                .or_else(|| load_disk_player_id(app));
-            if let Ok(mut guard) = state().lock() {
-                if let Some(id) = &fetched {
-                    save_disk_player_id(app, id);
-                    guard.player_id = Some(id.clone());
-                    guard.player_id_at = Some(Instant::now());
-                } else {
-                    guard.player_id_at = Some(Instant::now() - Duration::from_secs(1500));
-                }
-            }
-            fetched.or_else(|| state().lock().ok().and_then(|g| g.player_id.clone()))?
+    let _guard = match CONFIG_REFRESH.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            if let Some(cfg) = cached_player_config() { return Some(cfg); }
+            CONFIG_REFRESH.lock().ok()?
         }
     };
-
-    let mut configs = refresh_configs(app, agent, false);
-    if !configs.contains_key(&player_id) {
-        configs = refresh_configs(app, agent, true);
+    let mut configs = {
+        let cache = state().lock().ok()?;
+        let fresh = cache.player_id_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1800));
+        if fresh || cache.retry_at.is_some_and(|at| at > Instant::now()) {
+            drop(cache);
+            return cached_player_config();
+        }
+        cache.configs.clone()
+    };
+    let start = Instant::now();
+    if configs.is_empty() { configs = load_disk_configs(app); }
+    let fetched = agent.get(IFRAME_API_URL)
+        .config().timeout_global(Some(Duration::from_secs(4))).build()
+        .header("User-Agent", "Mozilla/5.0").call().ok()
+        .and_then(|mut r| r.body_mut().with_config().limit(512 * 1024).read_to_string().ok())
+        .and_then(|text| extract_player_id(&text));
+    let candidate = fetched.clone().or_else(|| load_disk_player_id(app));
+    let mut changed = false;
+    if let Some(id) = &candidate {
+        if !configs.contains_key(id) {
+            for url in PLAYER_CONFIG_URLS {
+                if let Some(text) = agent.get(url)
+                    .config().timeout_global(Some(Duration::from_secs(4))).build()
+                    .header("User-Agent", "YTM-Desk-Next/1.1").call().ok()
+                    .and_then(|mut r| r.body_mut().with_config().limit(1024 * 1024).read_to_string().ok())
+                {
+                    let registry = parse_player_configs(&text);
+                    if registry.contains_key(id) {
+                        configs.extend(registry);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
     }
-    let (sig_expr, n_class, sts) = configs.get(&player_id)?.clone();
-    Some(PlayerConfig {
-        player_id,
-        sig_expr,
-        n_class,
-        sts,
-    })
+    let matched = candidate.filter(|id| configs.contains_key(id));
+    let success = fetched.is_some() && matched.is_some();
+    if let Some(id) = &matched {
+        if changed { save_disk_configs(app, &configs); }
+        if success { save_disk_player_id(app, id); }
+    }
+    {
+        let mut cache = state().lock().ok()?;
+        if let Some(id) = matched {
+            cache.player_id = Some(id);
+            cache.configs = configs;
+        }
+        cache.player_id_at = success.then(Instant::now);
+        cache.retry_at = (!success).then(|| Instant::now() + Duration::from_secs(20));
+    }
+    let result = cached_player_config();
+    if let Some(app) = app {
+        crate::logger::log_event(app, "audio.config", serde_json::json!({
+            "refreshed":success, "available":result.is_some(), "elapsedMs":start.elapsed().as_millis()
+        }));
+    }
+    result
 }
 
 const YT_GLOBALS_PRELUDE: &str = r#"if(typeof globalThis.XMLHttpRequest==='undefined'){globalThis.XMLHttpRequest={prototype:{}};}
@@ -344,6 +326,8 @@ if(typeof globalThis.Intl==='undefined'){const NumberFormat=function(l,o){this.o
 "#;
 
 pub(crate) fn ensure_patched_script(app: &AppHandle, cfg: &PlayerConfig) -> Option<PathBuf> {
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _guard = BUILD.lock().ok()?;
     if let Ok(guard) = state().lock() {
         if let Some(path) = guard.patched_scripts.get(&cfg.player_id) {
             if path.is_file() {

@@ -53,6 +53,7 @@ try {
     $output = Join-Path $preview "$name.exe"
     $extracted = Join-Path $preview $name
     Copy-Item -LiteralPath $file.FullName -Destination $output
+    & (Join-Path $PSScriptRoot 'Sign-Update.ps1') -Installer $output -Optional
     & $archiver x $output "-o$extracted" -bsp0 -bso0
     if ($LASTEXITCODE) { throw 'Installer extraction failed.' }
     Write-Host "Installer: $output"

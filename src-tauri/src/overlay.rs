@@ -6,6 +6,9 @@ use tauri::{
     WebviewWindowBuilder,
 };
 
+#[path = "overlay_gpui.rs"]
+mod native;
+
 fn default_align() -> String {
     "center".into()
 }
@@ -14,6 +17,7 @@ fn default_align() -> String {
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct OverlayConfig {
+    pub gpui: bool,
     pub enabled: bool,
     pub font_size: u32,
     pub opacity: u32,
@@ -30,6 +34,7 @@ pub struct OverlayConfig {
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
+            gpui: native::executable().is_some(),
             enabled: false,
             font_size: 32,
             opacity: 100,
@@ -55,27 +60,23 @@ struct SavedPosition {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayStatus {
+    pub gpui_available: bool,
+    pub gpui_fallback: bool,
     pub config: OverlayConfig,
     pub editing: bool,
 }
 
-#[derive(Clone, Copy)]
-pub struct DragState {
-    px: i32,
-    py: i32,
-    pw: i32,
-    ph: i32,
-    cursor_px: i32,
-    cursor_py: i32,
-}
+#[path = "overlay_drag.rs"]
+mod drag;
 
 pub struct OverlayState {
+    native: Mutex<native::Renderer>,
     pub config: Mutex<OverlayConfig>,
     pub editing: Mutex<bool>,
-    pub last_payload: Mutex<Option<Value>>,
+    last_payload: Mutex<Option<(Value, std::time::Instant)>>,
     pub fit_height: Mutex<f64>,
     pub near_top: Mutex<bool>,
-    pub drag: Mutex<Option<DragState>>,
+    drag: Mutex<Option<drag::DragState>>,
     pub push_lock: tauri::async_runtime::Mutex<()>,
 }
 
@@ -87,6 +88,7 @@ impl OverlayState {
             .and_then(|b| serde_json::from_slice::<OverlayConfig>(&b).ok())
             .unwrap_or_default();
         Self {
+            native: Mutex::default(),
             config: Mutex::new(sanitize(cfg)),
             editing: Mutex::new(false),
             last_payload: Mutex::new(None),
@@ -119,6 +121,7 @@ fn data_path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
 }
 
 fn sanitize(mut c: OverlayConfig) -> OverlayConfig {
+    c.gpui &= native::executable().is_some();
     c.font_size = c.font_size.clamp(18, 64);
     c.opacity = c.opacity.clamp(25, 100);
     c.bg_opacity = c.bg_opacity.clamp(0, 90);
@@ -222,7 +225,14 @@ fn clamp_to_desktop_px(
     h_px: i32,
     scale: f64,
 ) -> (i32, i32) {
-    let Some((min_x, min_y, max_x, max_y)) = virtual_desktop_bounds_px(app, win) else {
+    clamp_in_bounds(virtual_desktop_bounds_px(app, win), x, y, w_px, h_px, scale)
+}
+
+fn clamp_in_bounds(
+    bounds: Option<(i32, i32, i32, i32)>, x: i32, y: i32,
+    w_px: i32, h_px: i32, scale: f64,
+) -> (i32, i32) {
+    let Some((min_x, min_y, max_x, max_y)) = bounds else {
         return (x, y);
     };
     let min_vx = w_px.min((120.0 * scale).round() as i32).max(40);
@@ -418,23 +428,58 @@ fn current_status(app: &AppHandle) -> OverlayStatus {
     let state = app.state::<OverlayState>();
     let config = state.config.lock().map(|c| c.clone()).unwrap_or_default();
     let editing = state.editing.lock().map(|e| *e).unwrap_or(false);
-    OverlayStatus { config, editing }
+    OverlayStatus { config, editing, gpui_available: native::executable().is_some(),
+        gpui_fallback: state.native.try_lock().is_ok_and(|n| n.failed()) }
+}
+
+// A settings click may arrive well after the last player clock sync.
+fn current_payload(state: &OverlayState) -> Value {
+    let Some((mut data, at)) = state.last_payload.lock().ok().and_then(|v| v.clone()) else {
+        return serde_json::json!({});
+    };
+    if data["playing"] == true {
+        let rate = data["rate"].as_f64().unwrap_or(1.);
+        let pos = data["position"].as_f64().unwrap_or_default();
+        data["position"] = serde_json::json!(pos + rate * at.elapsed().as_secs_f64().min(3.));
+    }
+    data
 }
 
 fn push_to_overlay(app: &AppHandle, relayout: bool, focus_on_edit: bool) -> Result<(), String> {
     let status = current_status(app);
     let has_window = app.get_webview_window("overlay").is_some();
     let state = app.state::<OverlayState>();
-    let mut payload = state
-        .last_payload
-        .lock()
-        .ok()
-        .and_then(|p| p.clone())
-        .unwrap_or_else(|| serde_json::json!({}));
+    // The editor uses a static sample. Do not push whole song timelines while moving.
+    if status.editing && !relayout && state.drag.lock().is_ok_and(|d| d.is_some()) {
+        return Ok(());
+    }
+    if !status.editing || !status.config.enabled {
+        if let Ok(mut slot) = state.drag.lock() { *slot = None; }
+    }
+    let mut payload = current_payload(&state);
     let has_song = payload["title"]
         .as_str()
         .is_some_and(|t| !t.trim().is_empty());
     let should_show = status.config.enabled && (status.editing || has_song);
+    if should_show && status.config.gpui && has_song {
+        let (drawing, presented) = {
+            let mut renderer = state.native.lock().map_err(|_| "renderer unavailable")?;
+            let drawing = renderer.push(app, &status.config, payload.clone(), relayout, status.editing);
+            (drawing, renderer.presented())
+        };
+        if drawing && !status.editing && (presented || !has_window) {
+            if let Some(editor) = app.get_webview_window("overlay") {
+                let _ = editor.hide();
+                let _ = editor.destroy();
+            }
+            return Ok(());
+        }
+        if !drawing && !status.gpui_fallback {
+            let _ = app.emit("overlay-state-changed", current_status(app));
+        }
+    } else if let Ok(mut native) = state.native.lock() {
+        native.stop();
+    }
     if !should_show && !has_window {
         return Ok(());
     }
@@ -510,23 +555,25 @@ pub async fn overlay_config(
             .map(|c| (c.enabled, c.width, c.layout.clone(), c.font_size))
             .unwrap_or((false, 900, "horizontal".into(), 32));
         let becoming_enabled = !prev_enabled && next.enabled;
-        if !next.enabled {
+        let renderer_changed = state.config.lock().is_ok_and(|c| c.gpui != next.gpui);
+        if renderer_changed || becoming_enabled {
+            if let Ok(mut native)=state.native.lock(){ native.reset(); }
+        }
+        // A display toggle must never capture input. Only explicit edit/reset
+        // commands may unlock the overlay. Keep editing when only styling changes.
+        if !next.enabled || becoming_enabled {
             if let Ok(mut ed) = state.editing.lock() {
                 *ed = false;
             }
-        } else if becoming_enabled {
-            if let Ok(mut ed) = state.editing.lock() {
-                *ed = true;
-            }
         }
-        let geometry_changed = prev_enabled != next.enabled
+        let geometry_changed = renderer_changed || prev_enabled != next.enabled
             || prev_width != next.width
             || prev_layout != next.layout
             || prev_font != next.font_size;
         if let Ok(mut cfg) = state.config.lock() {
             *cfg = next;
         }
-        push_to_overlay_async(&app, geometry_changed, becoming_enabled).await?;
+        push_to_overlay_async(&app, geometry_changed, false).await?;
         let _ = app.emit("overlay-state-changed", current_status(&app));
     }
     Ok(current_status(&app))
@@ -545,12 +592,7 @@ pub fn overlay_ready(app: AppHandle) -> Value {
                 serde_json::json!({ "left": 0, "top": 0, "width": 900, "height": 200 }),
             )
         });
-    let mut payload = state
-        .last_payload
-        .lock()
-        .ok()
-        .and_then(|p| p.clone())
-        .unwrap_or_else(|| serde_json::json!({}));
+    let mut payload = current_payload(&state);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("editing".into(), Value::Bool(status.editing));
         obj.insert("nearTop".into(), Value::Bool(near_top));
@@ -590,7 +632,7 @@ pub async fn overlay_sync(
     payload: Value,
 ) -> Result<(), String> {
     if let Ok(mut slot) = state.last_payload.lock() {
-        *slot = Some(payload);
+        *slot = Some((payload, std::time::Instant::now()));
     }
     let status = current_status(&app);
     if !status.config.enabled && !status.editing && app.get_webview_window("overlay").is_none() {
@@ -687,63 +729,14 @@ pub fn overlay_drag(
     let win = app
         .get_webview_window("overlay")
         .ok_or_else(|| "悬浮歌词窗口未打开".to_string())?;
-    let sc = win.scale_factor().unwrap_or(1.0);
-
-    if phase == "begin" {
-        let pos = win.outer_position().map_err(|e| e.to_string())?;
-        let sz = win.outer_size().map_err(|e| e.to_string())?;
-        let (cpx, cpy) = cursor_screen_px().unwrap_or_else(|| {
-            (
-                (origin_x.unwrap_or(0.0) * sc).round() as i32,
-                (origin_y.unwrap_or(0.0) * sc).round() as i32,
-            )
-        });
-        if let Ok(mut slot) = state.drag.lock() {
-            *slot = Some(DragState {
-                px: pos.x,
-                py: pos.y,
-                pw: sz.width as i32,
-                ph: sz.height as i32,
-                cursor_px: cpx,
-                cursor_py: cpy,
-            });
-        }
-        return Ok(viewport_info(&app, &win).1);
-    }
-
-    let drag_origin = state.drag.lock().ok().and_then(|s| *s);
-    let Some(orig) = drag_origin else {
-        return Ok(viewport_info(&app, &win).1);
-    };
-
-    let (cpx, cpy) = cursor_screen_px().unwrap_or_else(|| {
-        (
-            (origin_x.unwrap_or(0.0) * sc).round() as i32,
-            (origin_y.unwrap_or(0.0) * sc).round() as i32,
-        )
-    });
-    let raw_x = orig.px + (cpx - orig.cursor_px);
-    let raw_y = orig.py + (cpy - orig.cursor_py);
-    let (nx, ny) = clamp_to_desktop_px(&app, Some(&win), raw_x, raw_y, orig.pw, orig.ph, sc);
-
-    let _ = win.set_position(PhysicalPosition::new(nx, ny));
-    let (nt, vp) = viewport_info(&app, &win);
-    if let Ok(mut slot) = state.near_top.lock() {
-        *slot = nt;
-    }
-
-    if phase == "end" {
-        if let Ok(mut slot) = state.drag.lock() {
-            *slot = None;
-        }
-        save_physical_pos(&app, nx, ny);
-    }
-    Ok(vp)
+    drag::handle(&app, &win, &phase, (origin_x.unwrap_or_default(), origin_y.unwrap_or_default()))
 }
 
 #[tauri::command]
 pub fn overlay_start_drag(win: tauri::WebviewWindow) -> Result<(), String> {
-    crate::now_widget::apply_window_interactive(&win, true);
+    if win.label() != "overlay" || !win.state::<OverlayState>().editing.lock().is_ok_and(|ed| *ed) {
+        return Err("请先进入歌词调整模式".into());
+    }
     win.start_dragging().map_err(|e| e.to_string())
 }
 
@@ -806,11 +799,12 @@ async fn lock_inner_async(app: &AppHandle, _toolbar_height: f64) -> Result<Overl
     if let Ok(mut fh) = state.fit_height.lock() {
         *fh = 0.0;
     }
-    let _ = push_to_overlay_async(app, false, false).await;
+    // Relinquish input before waiting for a redraw or a GPUI handoff.
     if let Some(win) = app.get_webview_window("overlay") {
         crate::now_widget::apply_window_interactive(&win, false);
         crate::now_widget::ensure_topmost_no_activate(&win);
     }
+    push_to_overlay_async(app, false, false).await?;
     let status = current_status(app);
     let _ = app.emit("overlay-state-changed", status.clone());
     Ok(status)
@@ -859,6 +853,10 @@ pub(crate) fn toggle_edit(app: &AppHandle) {
     });
 }
 
+pub(crate) fn native_overlay_open(app:&AppHandle)->bool{
+    app.try_state::<OverlayState>().is_some_and(|s|s.native.try_lock().map_or(true,|n|n.active()))
+}
+
 pub(crate) fn spawn_hotkeys(app: AppHandle) {
     // Native background sync loop for floating lyrics overlay: immune to WebView2 hidden-window timer throttling
     {
@@ -868,16 +866,27 @@ pub(crate) fn spawn_hotkeys(app: AppHandle) {
             let mut last_playing = false;
             let mut last_pushed_pos = -10.0f64;
             let mut last_push_at = std::time::Instant::now();
+            let mut last_discord_push_at = std::time::Instant::now();
+            let mut last_widget_push_at = std::time::Instant::now();
             loop {
-                let overlay_open = bg_app.get_webview_window("overlay").is_some();
-                if !overlay_open {
-                    std::thread::sleep(std::time::Duration::from_millis(1000));
-                    continue;
+                let (native_open,native_lost)=native::health(&bg_app);
+                if native_lost {
+                    let app=bg_app.clone();
+                    tauri::async_runtime::spawn(async move {let _=push_to_overlay_async(&app,true,false).await;});
                 }
-                std::thread::sleep(std::time::Duration::from_millis(400));
+                let overlay_open = native_open || bg_app
+                    .get_webview_window("overlay")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                let widget_open = bg_app
+                    .get_webview_window("now-widget")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                std::thread::sleep(std::time::Duration::from_millis(if overlay_open || widget_open { 400 } else { 900 }));
                 let Some(playback) = bg_app.try_state::<crate::playback::Playback>() else {
                     continue;
                 };
+                let requested_at = std::time::Instant::now();
                 let Ok(snap) = playback.request_blocking(crate::playback::Command::Snapshot) else {
                     continue;
                 };
@@ -887,11 +896,7 @@ pub(crate) fn spawn_hotkeys(app: AppHandle) {
                     .map(|s| s.id.clone())
                     .or_else(|| snap.index.and_then(|i| snap.queue.get(i).cloned()))
                     .unwrap_or_default();
-                let song_changed = !song_key.is_empty() && song_key != last_song_key;
-                if song_changed {
-                    last_song_key = song_key;
-                    let _ = bg_app.emit("overlay-bg-refresh", ());
-                }
+                let song_changed = song_key != last_song_key;
                 let playing_changed = snap.playing != last_playing;
                 let expected_pos = if last_playing {
                     last_pushed_pos + last_push_at.elapsed().as_secs_f64() * f64::from(snap.speed.max(0.25))
@@ -899,36 +904,85 @@ pub(crate) fn spawn_hotkeys(app: AppHandle) {
                     last_pushed_pos
                 };
                 let pos_drifted = (snap.position - expected_pos).abs() > 0.45;
-                let periodic_due = snap.playing && last_push_at.elapsed() >= std::time::Duration::from_millis(1500);
-                if playing_changed || pos_drifted || periodic_due {
+
+                // 1. Always keep Discord Rich Presence synced natively in Rust (independent of WebView2 timers)
+                if song_changed
+                    || playing_changed
+                    || pos_drifted
+                    || last_discord_push_at.elapsed() >= std::time::Duration::from_secs(5)
+                {
+                    if let Some(presence) = bg_app.try_state::<crate::discord::Presence>() {
+                        presence.update(&snap);
+                    }
+                    last_discord_push_at = std::time::Instant::now();
+                }
+
+                // 2. Keep Now-Playing Floating Widget synced natively in Rust
+                if widget_open
+                    && (song_changed
+                        || playing_changed
+                        || pos_drifted
+                        || (snap.playing && last_widget_push_at.elapsed() >= std::time::Duration::from_millis(1000)))
+                {
+                    crate::now_widget::sync_from_snapshot(&bg_app, &snap);
+                    last_widget_push_at = std::time::Instant::now();
+                }
+
+                // 3. Keep Floating Lyrics Overlay synced natively in Rust + wake main UI on track change
+                if song_changed {
+                    last_song_key = song_key;
+                    let _ = bg_app.emit("overlay-bg-refresh", ());
+                }
+
+                let periodic_due = overlay_open
+                    && snap.playing
+                    && last_push_at.elapsed() >= std::time::Duration::from_millis(1500);
+                if playing_changed || pos_drifted || periodic_due || song_changed {
                     last_playing = snap.playing;
                     last_pushed_pos = snap.position;
                     last_push_at = std::time::Instant::now();
-                    let state = bg_app.state::<OverlayState>();
-                    let updated = if let Ok(mut slot) = state.last_payload.lock() {
-                        if let Some(val) = slot.as_mut() {
-                            if let Some(obj) = val.as_object_mut() {
-                                let offset = obj.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                obj.insert("playing".into(), Value::Bool(snap.playing));
-                                obj.insert("rate".into(), serde_json::json!(snap.speed));
-                                obj.insert("position".into(), serde_json::json!((snap.position - offset).max(0.0)));
-                                true
+                    if overlay_open {
+                        let state = bg_app.state::<OverlayState>();
+                        let updated = if let Ok(mut slot) = state.last_payload.lock() {
+                            // The UI may have already delivered complete lyrics for this song.
+                            // Never erase them or rewind to a snapshot taken before that delivery.
+                            if let Some((val, at)) = slot.as_mut().filter(|(_, at)| *at <= requested_at) {
+                                *at = std::time::Instant::now();
+                                if let Some(obj) = val.as_object_mut() {
+                                    if song_changed && obj.get("songId").and_then(Value::as_str) != Some(last_song_key.as_str()) {
+                                        let title = snap.current_song.as_ref().map(|s| s.title.clone())
+                                            .unwrap_or_else(|| last_song_key.clone());
+                                        let artist = snap.current_song.as_ref()
+                                            .map(|s| crate::lyrics::artist_name(&s.detail).to_owned()).unwrap_or_default();
+                                        obj.insert("songId".into(), Value::String(last_song_key.clone()));
+                                        obj.insert("title".into(), Value::String(title));
+                                        obj.insert("artist".into(), Value::String(artist));
+                                        obj.insert("lines".into(), Value::Array(Vec::new()));
+                                        obj.insert("synced".into(), Value::Bool(false));
+                                        obj.insert("offset".into(), Value::from(0));
+                                    }
+                                    let offset = obj.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                    obj.insert("playing".into(), Value::Bool(snap.playing));
+                                    obj.insert("rate".into(), serde_json::json!(snap.speed));
+                                    obj.insert("position".into(), serde_json::json!((snap.position - offset).max(0.0)));
+                                    true
+                                } else {
+                                    false
+                                }
                             } else {
                                 false
                             }
                         } else {
                             false
+                        };
+                        if updated {
+                            let push_app = bg_app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = push_to_overlay_async(&push_app, false, false).await;
+                            });
                         }
-                    } else {
-                        false
-                    };
-                    if updated {
-                        let push_app = bg_app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _ = push_to_overlay_async(&push_app, false, false).await;
-                        });
                     }
-                    if playing_changed || pos_drifted {
+                    if !song_changed && (playing_changed || pos_drifted) {
                         let _ = bg_app.emit("overlay-bg-refresh", ());
                     }
                 }

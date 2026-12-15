@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
     time::{Duration, Instant},
@@ -117,6 +117,8 @@ pub(crate) enum Command {
     #[serde(skip_deserializing)]
     Checkpoint,
     #[serde(skip_deserializing)]
+    ResetLookahead,
+    #[serde(skip_deserializing)]
     ClaimPrepared(PathBuf, mpsc::Sender<NativeSession>),
     #[serde(skip_deserializing)]
     RadioCandidate(String, Option<crate::catalog::Song>),
@@ -128,6 +130,8 @@ pub(crate) enum Command {
     Add(Vec<PathBuf>),
     #[serde(skip_deserializing)]
     QueueLocal(Vec<PathBuf>, usize, bool),
+    #[serde(skip_deserializing)]
+    Prepared(Selection, Box<Command>),
     #[serde(skip_deserializing)]
     PlayOnline(PathBuf, crate::catalog::Song, Option<NativeSession>),
     #[serde(skip_deserializing)]
@@ -165,7 +169,37 @@ pub(crate) enum Command {
 type Message = (Command, mpsc::Sender<Result<Snapshot, String>>);
 
 #[derive(Clone)]
-pub(crate) struct Playback(mpsc::Sender<Message>, Arc<AtomicBool>);
+pub(crate) struct Playback(mpsc::Sender<Message>, Arc<AtomicBool>, Arc<AtomicU64>);
+
+#[derive(Clone)]
+pub(crate) struct Selection {
+    epoch: Arc<AtomicU64>,
+    id: u64,
+    started: Instant,
+}
+
+impl Selection {
+    pub fn check(&self) -> Result<(), String> {
+        if self.epoch.load(Ordering::Acquire) == self.id { Ok(()) }
+        else { Err("已切换至其他歌曲".into()) }
+    }
+    pub fn ready(self, command: Command) -> Command {
+        Command::Prepared(self, Box::new(command))
+    }
+}
+
+#[test]
+fn only_latest_selection_may_start() {
+    let (tx, _) = mpsc::channel();
+    let playback = Playback(tx, Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let first = playback.begin_selection();
+    let second = playback.begin_selection();
+    assert!(first.check().is_err());
+    playback.interrupt_selection(&Command::Snapshot);
+    assert!(second.check().is_ok());
+    playback.interrupt_selection(&Command::Next);
+    assert!(second.check().is_err());
+}
 
 impl Playback {
     pub(crate) fn spawn(app: tauri::AppHandle) -> Self {
@@ -200,12 +234,14 @@ impl Playback {
             let mut last_checkpoint = Instant::now();
             let mut last_listen = Instant::now();
             let mut announced = 0;
+            let mut pending_start: Option<(u64, Instant)> = None;
+            let mut first_tick: Option<(u64, Instant, f64)> = None;
             let mut notice_expiry = None;
             let mut used_queue = !player.queue.is_empty();
             loop {
                 let mut flush = false;
                 let mut reply_result = None;
-                let wait_ms = if player.is_playing()
+                let wait_ms = if player.outgoing.is_some() { 20 } else if player.is_playing()
                     && player
                         .duration
                         .is_some_and(|d| d.as_secs_f64() - player.position() < 2.5)
@@ -214,10 +250,12 @@ impl Playback {
                 } else if player.is_playing() {
                     70
                 } else {
-                    180
+                    500
                 };
                 match receiver.recv_timeout(Duration::from_millis(wait_ms)) {
                     Ok((command, reply)) => {
+                        let issued = Instant::now();
+                        let previous_generation = player.generation;
                         flush = !matches!(
                             command,
                             Command::Snapshot
@@ -251,8 +289,17 @@ impl Playback {
                                 }
                                 Ok(())
                             }),
+                            Command::Prepared(ticket, command) => ticket.check().and_then(|()| {
+                                player.apply(*command)?;
+                                pending_start = Some((player.generation, ticket.started));
+                                Ok(())
+                            }),
                             command => player.apply(command),
                         };
+                        if result.is_ok() && previous_generation != player.generation
+                            && pending_start.is_none_or(|(gen_id, _)| gen_id != player.generation) {
+                            pending_start = Some((player.generation, issued));
+                        }
                         reply_result = Some((reply, result));
                     }
                     Err(RecvTimeoutError::Timeout) => player.advance(),
@@ -290,6 +337,13 @@ impl Playback {
                 if let Some(app) = &player.app {
                     if player.generation != announced && player.is_playing() {
                         announced = player.generation;
+                        let start = pending_start.take().filter(|(generation, _)| *generation == announced).map(|(_, start)|start);
+                        first_tick = Some((announced, start.unwrap_or_else(Instant::now), player.position()));
+                        if let Some(start) = start {
+                            crate::logger::log_event(app, "audio.playing", serde_json::json!({
+                                "requestToPlayingMs": start.elapsed().as_millis()
+                            }));
+                        }
                         let options = app
                             .state::<crate::desktop_settings::DesktopSettings>()
                             .current();
@@ -318,6 +372,18 @@ impl Playback {
                         notice_expiry = None;
                     }
                 }
+                if let Some((generation, start, initial)) = first_tick {
+                    if generation != player.generation || !player.is_playing() || start.elapsed() > Duration::from_secs(45) {
+                        first_tick = None;
+                    } else if player.position() > initial + 0.01 {
+                        if let Some(app) = &player.app {
+                            crate::logger::log_event(app, "audio.first_progress", serde_json::json!({
+                                "elapsedMs": start.elapsed().as_millis(), "engine": player.transport
+                            }));
+                        }
+                        first_tick = None;
+                    }
+                }
                 if let Some((reply, result)) = reply_result.take() {
                     let _ = reply.send(result.map(|()| player.snapshot()));
                 }
@@ -341,7 +407,7 @@ impl Playback {
                 }
             }
         });
-        Self(sender, resident_mpv)
+        Self(sender, resident_mpv, Arc::new(AtomicU64::new(0)))
     }
 
     pub(crate) fn has_resident_mpv(&self) -> bool {
@@ -355,7 +421,23 @@ impl Playback {
         }
     }
 
+    pub(crate) fn begin_selection(&self) -> Selection {
+        Selection {
+            id: self.2.fetch_add(1, Ordering::AcqRel).wrapping_add(1),
+            epoch: self.2.clone(),
+            started: Instant::now(),
+        }
+    }
+
+    fn interrupt_selection(&self, command: &Command) {
+        if matches!(command, Command::Next | Command::Previous | Command::Play(_) | Command::QueueLocal(..)
+            | Command::QueueOnline(_, QueueMode::Play, ..) | Command::Pause) {
+            self.2.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     pub(crate) fn post(&self, command: Command) {
+        self.interrupt_selection(&command);
         let (reply, _) = mpsc::channel();
         let _ = self.0.send((command, reply));
     }
@@ -374,6 +456,7 @@ impl Playback {
     }
 
     pub(crate) fn request_blocking(&self, command: Command) -> Result<Snapshot, String> {
+        self.interrupt_selection(&command);
         let (reply, result) = mpsc::channel();
         self.0.send((command, reply)).map_err(|_| "播放器已停止")?;
         result.recv().map_err(|_| "播放器未返回结果")?
@@ -512,6 +595,19 @@ impl Default for Player {
             lyrics: vec![],
             error: None,
         }
+    }
+}
+
+fn fade_gains(fraction: f32) -> (f32, f32) {
+    let (incoming, outgoing) = (fraction.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin_cos();
+    (outgoing.max(0.0), incoming)
+}
+
+#[test]
+fn equal_power_transition_has_no_midpoint_dip() {
+    for i in 0..=100 {
+        let (outgoing, incoming) = fade_gains(i as f32 / 100.);
+        assert!((outgoing * outgoing + incoming * incoming - 1.).abs() < 1e-5);
     }
 }
 
@@ -737,16 +833,18 @@ impl Player {
             let _ = prepared.equalizer(&self.equalizer);
             if prepared.transport.starts_with("libmpv") {
                 let _ = prepared.effects(self.audio_effects);
+                let _ = prepared.audio_output(&self.audio_output.device, self.audio_output.exclusive);
             }
             prepared.prepared_filters_applied = true;
         }
         if let Some(app) = self.app.as_ref()
+            && !self.shuffle && !self.repeat_one && self.priority.is_empty()
             && self.prefetched_gen != self.generation
             && self.is_playing()
         {
             self.prefetched_gen = self.generation;
             let mut cursor = next.or(self.index);
-            let mut remaining = 2usize;
+            let mut remaining = 1usize;
             let mut visited = Vec::with_capacity(3);
             while remaining > 0 {
                 let Some(cur) = cursor else { break };
@@ -994,9 +1092,10 @@ impl Player {
         let mut finish_fade = false;
         if let Some((ref mut old, started, fade_secs)) = self.outgoing {
             let t = (started.elapsed().as_secs_f32() / fade_secs.max(0.1)).clamp(0.0, 1.0);
-            let _ = old.volume(self.volume * (1.0 - t));
+            let (out_gain, in_gain) = fade_gains(t);
+            let _ = old.volume(self.volume * out_gain);
             if let Some(cur) = self.native.as_mut() {
-                let _ = cur.volume(self.volume * t);
+                let _ = cur.volume(self.volume * in_gain);
             }
             if t >= 1.0 || !matches!(old.status(), NativeStatus::Active) {
                 finish_fade = true;
@@ -1010,7 +1109,7 @@ impl Player {
         }
 
         let fade_secs = self.audio_effects.crossfade_seconds;
-        if fade_secs > 0 && self.outgoing.is_none() && !self.repeat_one && self.is_playing() {
+        if fade_secs > 0 && !self.audio_output.exclusive && self.outgoing.is_none() && !self.repeat_one && self.is_playing() {
             let should_fade = self.native.as_ref().is_some_and(|session| {
                 session.length.is_some_and(|len| {
                     len > fade_secs as f64 + 2.0
@@ -1059,6 +1158,7 @@ impl Player {
                     self.native = None;
                 }
                 NativeStatus::Failed(native_error) => {
+                    if self.transport.ends_with("-stream") { crate::stream_mode::observe(true); }
                     let position = session.position;
                     let was_paused = session.paused;
                     let was_stream = matches!(self.transport, "windows-stream" | "libmpv-stream");
@@ -1379,6 +1479,7 @@ impl Player {
             | Command::Checkpoint
             | Command::RestoreQueue(_)
             | Command::QueuePreferences(_) => {}
+            Command::ResetLookahead => self.lookahead = Lookahead::default(),
             Command::ClaimPrepared(path, reply) => {
                 if self.app.as_ref().is_some_and(crate::catalog::mpv_selected) {
                     if let Some(session) = self.lookahead.take(&path) {
@@ -1425,6 +1526,10 @@ impl Player {
                 if self.index.is_none() && !self.queue.is_empty() {
                     self.play(0)?;
                 }
+            }
+            Command::Prepared(ticket, inner) => {
+                ticket.check()?;
+                return self.apply(*inner);
             }
             Command::PlayOnline(path, song, prepared) => {
                 self.outgoing = None;
@@ -1531,7 +1636,7 @@ impl Player {
                 }
             }
             Command::Pause => {
-                self.outgoing = None;
+                self.finish_transition();
                 if let Some(session) = self.native.as_mut() {
                     session.pause(true)?;
                 } else if let Some(sink) = &self.sink {
@@ -1548,6 +1653,7 @@ impl Player {
                 }
             }
             Command::Toggle => {
+                self.finish_transition();
                 if let Some(session) = self.native.as_mut() {
                     session.pause(!session.paused)?;
                 } else if let Some(sink) = &self.sink {
@@ -1565,6 +1671,7 @@ impl Player {
                 }
             }
             Command::Seek(seconds) if seconds.is_finite() && seconds >= 0.0 => {
+                self.finish_transition();
                 self.seek_to(seconds)?;
             }
             Command::SeekBy(delta) if delta.is_finite() => {
@@ -1573,6 +1680,7 @@ impl Player {
                     let bounded = self
                         .duration
                         .map_or(target, |d| target.min((d.as_secs_f64() - 0.1).max(0.0)));
+                    self.finish_transition();
                     self.seek_to(bounded)?;
                 }
             }
@@ -1588,17 +1696,20 @@ impl Player {
             }
             Command::AudioEffects(value) => self.set_effects(value.validated()?)?,
             Command::AudioOutput(device, exclusive) => {
-                self.audio_output = crate::resume::AudioOutputConfig { device, exclusive };
+                self.finish_transition();
                 if let Some(session) = self
                     .native
                     .as_mut()
                     .filter(|s| s.transport.starts_with("libmpv"))
                 {
-                    session.audio_output(&self.audio_output.device, self.audio_output.exclusive)?;
+                    session.audio_output(&device, exclusive)?;
                 }
+                self.audio_output = crate::resume::AudioOutputConfig { device, exclusive };
+                self.lookahead = Lookahead::default();
             }
             Command::Equalizer(profile) => {
                 self.equalizer = profile.checked()?;
+                if let Some(next) = self.lookahead.ready.as_mut() { next.prepared_filters_applied = false; }
                 if let Some(session) = self.native.as_mut() {
                     session.equalizer(&self.equalizer)?;
                 }
@@ -1645,6 +1756,12 @@ impl Player {
         Ok(())
     }
 
+    fn finish_transition(&mut self) {
+        if self.outgoing.take().is_some() {
+            if let Some(cur) = self.native.as_mut() { let _ = cur.volume(self.volume); }
+        }
+    }
+
     fn set_effects(&mut self, value: AudioEffects) -> Result<(), String> {
         if let Some(session) = self
             .native
@@ -1653,6 +1770,8 @@ impl Player {
         {
             session.effects(value)?;
         }
+        if let Some(next) = self.lookahead.ready.as_mut() { next.prepared_filters_applied = false; }
+        if value.crossfade_seconds == 0 { self.finish_transition(); }
         self.audio_effects = value;
         Ok(())
     }
@@ -2018,6 +2137,7 @@ mod tests {
             reverb: crate::resume::Reverb::Hall,
             vocal_removal: true,
             loudness_normalization: true,
+            loudness_target: -16,
             crossfade_seconds: 6,
             silence_trim: false,
         };

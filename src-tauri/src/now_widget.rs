@@ -612,3 +612,58 @@ pub async fn now_widget_sync(app: AppHandle, payload: Value) -> Result<(), Strin
     }
     Ok(())
 }
+
+pub(crate) fn sync_from_snapshot(app: &AppHandle, snap: &crate::playback::Snapshot) {
+    if !current_status(app).enabled {
+        return;
+    }
+    let Some(win) = app.get_webview_window("now-widget") else {
+        return;
+    };
+    if !win.is_visible().unwrap_or(false) {
+        return;
+    }
+    let st = app.state::<NowWidgetState>();
+    let title = snap
+        .current_song
+        .as_ref()
+        .map(|s| s.title.clone())
+        .or_else(|| snap.index.and_then(|i| snap.queue.get(i).cloned()))
+        .unwrap_or_else(|| "等待播放".into());
+    let artist = snap
+        .current_song
+        .as_ref()
+        .map(|s| s.detail.clone())
+        .unwrap_or_default();
+    let cover = snap
+        .current_song
+        .as_ref()
+        .map(|s| s.cover.clone())
+        .unwrap_or_default();
+    let accent = st
+        .last_payload
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref()
+                .and_then(|v| v.get("accent").and_then(|a| a.as_str()).map(String::from))
+        });
+    let mut payload = serde_json::json!({
+        "title": title,
+        "artist": artist,
+        "cover": cover,
+        "playing": snap.playing,
+        "position": snap.position,
+        "duration": snap.duration.unwrap_or(0.0),
+    });
+    if let (Some(acc), Some(obj)) = (accent, payload.as_object_mut()) {
+        obj.insert("accent".into(), Value::String(acc));
+    }
+    if let Ok(mut slot) = st.last_payload.lock() {
+        *slot = Some(payload);
+    }
+    let push_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = push_widget_async(&push_app, false, false).await;
+    });
+}

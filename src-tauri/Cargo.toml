@@ -1,6 +1,6 @@
 [package]
 name = "ytm-desk-next"
-version = "1.1.4"
+version = "1.1.5"
 description = "YTM Desk Windows rewrite"
 edition = "2024"
 
@@ -17,6 +17,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+ring = "0.17"
+semver = "1"
 tiny_http = "0.12"
 fastrand = "2"
 base64 = "0.21"

@@ -33,6 +33,8 @@ fn quality_cache() -> &'static Mutex<HashMap<String, TrackQuality>> {
     QUALITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn forget_quality() { if let Ok(mut cache) = quality_cache().lock() { cache.clear(); } }
+
 fn cache_quality(id: &str, info: TrackQuality) {
     if let Ok(mut map) = quality_cache().lock() {
         if map.len() >= 256 {
@@ -268,7 +270,7 @@ fn pick_format(value: &Value, allow_opus: bool) -> Option<(&str, u64, bool)> {
             let len = number(&format["contentLength"]).filter(|&size| size > 0)?;
             Some((number(&format["bitrate"]).unwrap_or(0), url, len, is_opus))
         })
-        .max_by_key(|item| item.0)
+        .max_by_key(|item| crate::stream_mode::score(item.0,crate::stream_mode::limit()))
         .map(|(_, url, len, is_opus)| (url, len, is_opus))
 }
 
@@ -460,7 +462,8 @@ fn pick_browser_audio(
             Some((bitrate, len, is_opus, row, url))
         })
         .collect();
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let ceiling = crate::stream_mode::limit();
+    candidates.sort_by_key(|row| std::cmp::Reverse(crate::stream_mode::score(row.0, ceiling)));
     let signed_in = payload["signedIn"].as_bool().unwrap_or(false);
     let has_pot = payload["hasPot"].as_bool().unwrap_or(false);
     let verify_started = std::time::Instant::now();
@@ -505,7 +508,7 @@ pub(super) fn direct_audio_stream(
     let alternate_id = id.to_owned();
 
     let candidate = prefer_primary(
-        PRIMARY_HEAD_START,
+        if allow_web_fallback { Duration::from_millis(380) } else { PRIMARY_HEAD_START },
         move || {
             pick_browser_web_remix(
                 &browser_app,
@@ -517,6 +520,7 @@ pub(super) fn direct_audio_stream(
         },
         move || pick_fast_alternate(alternate_agent, alternate_id, allow_opus, allow_hls),
     );
+    if allow_web_fallback { crate::stream_mode::observe(started.elapsed() > Duration::from_secs(2) || candidate.is_none()); }
     if let Some(mut candidate) = candidate {
         if let Some(quality) = candidate.quality {
             cache_quality(id, quality);
@@ -767,7 +771,8 @@ fn request_web_audio(
     if candidates.is_empty() {
         return None;
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let ceiling = crate::stream_mode::limit();
+    candidates.sort_by_key(|row| std::cmp::Reverse(crate::stream_mode::score(row.0, ceiling)));
     let decoded = if !sigs.is_empty() || !n_list.is_empty() {
         crate::cipher::decode_with_qjs(app, tools, cfg, &sigs, &n_list).unwrap_or_default()
     } else {
@@ -836,7 +841,7 @@ pub async fn track_quality(id: String) -> Result<Option<TrackQuality>, String> {
                             .as_str()
                             .is_some_and(|m| m.starts_with("audio/"))
                     })
-                    .max_by_key(|f| number(&f["bitrate"]).unwrap_or(0))
+                    .max_by_key(|f| crate::stream_mode::score(number(&f["bitrate"]).unwrap_or(0),crate::stream_mode::limit()))
                 {
                     let q = extract_quality(best);
                     cache_quality(&id, q.clone());

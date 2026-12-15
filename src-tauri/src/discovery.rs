@@ -1218,13 +1218,15 @@ fn collect_playlist_items(node: &Value, out: &mut Vec<Item>, seen: &mut HashSet<
 #[tauri::command]
 pub async fn account_playlists(app: tauri::AppHandle) -> Result<Vec<Item>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let auth = ytm_auth_headers(&app)
+        let (cookie, auth_hdr, meta) = ytm_auth_session(&app, true)
             .ok_or_else(|| "请先登录 YouTube Music 账号以同步歌单".to_string())?;
-        let j = request_hl_authed(
+        let j = request_ytm_authed_strict(
             "browse",
             json!({"browseId": "FEmusic_liked_playlists"}),
             "zh-CN",
-            Some(&auth),
+            &cookie,
+            &auth_hdr,
+            &meta,
         )?;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -1236,11 +1238,13 @@ pub async fn account_playlists(app: tauri::AppHandle) -> Result<Vec<Item>, Strin
             if pages >= 5 || !seen_tokens.insert(tok.clone()) {
                 break;
             }
-            let Ok(page) = request_hl_authed(
+            let Ok(page) = request_ytm_authed_strict(
                 "browse",
                 json!({"continuation": tok}),
                 "zh-CN",
-                Some(&auth),
+                &cookie,
+                &auth_hdr,
+                &meta,
             ) else {
                 break;
             };
@@ -1897,7 +1901,7 @@ mod artwork_tests {
         }}}, "contents":{"musicPlaylistShelfRenderer":{"contents":[{
             "musicResponsiveListItemRenderer":{"playlistItemData":{"videoId":"12345678901"},"title":{"simpleText":"A song"}}
         }]}}});
-        let details = collection_from_response(&response);
+        let (details, _) = collection_from_response_with_artist(&response);
         assert_eq!(details.cover, "https://yt3.googleusercontent.com/album");
         assert_eq!(details.tracks[0].title, "A song");
     }

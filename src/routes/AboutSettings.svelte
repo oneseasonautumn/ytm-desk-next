@@ -44,7 +44,7 @@
   } | null>(null);
   let updateError = $state('');
   let updateInstallMsg = $state('');
-  const ver = $derived(version || '1.1.4');
+  const ver = $derived(version || '1.1.5');
 
   function toggleIncludePreview(next: boolean) {
     includePreview = next;
@@ -82,9 +82,26 @@
 
   const releases = [
     {
+      ver: '1.1.5',
+      date: '15 Dec 2026',
+      current: true,
+      sections: [
+        {
+          title: '1.1.5 沉浸模式、键盘 RGB 联动、Spotify 歌单导入与互联稳定性升级',
+          items: [
+            '新增主流键盘 RGB 音乐律动联动（OpenRGB / Razer Chroma / SteelSeries GG），支持封面呼吸、频谱波浪与霓虹节拍 22 FPS 实时同步。',
+            '沉浸模式升级：支持副屏全屏展示、3.2 秒自动隐藏播放栏与悬浮组件、强化氛围灯与暗角可读性，修复逐字歌词黑边问题。',
+            '歌词清洗升级：自动过滤开头歌名/歌手/词曲编曲制作信息，并将间奏/纯音乐空行统一替换为「♪ ♪ ♪」。',
+            '跨平台歌单导入新增 Spotify 公开歌单支持，网易云 / QQ / Apple Music / Spotify 上限统一提升至 1000 首。',
+            '全面优化 PC 与 Android 局域网互联稳定性（100s 请求超时、多脉冲 UDP 发现、端口变更自动重连与重发、收藏与歌词缓存同步），补全 6 种语言翻译与在线音质模式。',
+          ],
+        },
+      ],
+    },
+    {
       ver: '1.1.4',
       date: '10 Dec 2026',
-      current: true,
+      current: false,
       sections: [
         {
           title: '1.1.4 主题焕新与歌单同步：空气玻璃/象牙陶土双模式、自动歌单同步与一键加入账号歌单',

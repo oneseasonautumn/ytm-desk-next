@@ -275,8 +275,8 @@
     <div class="lm-body">
       <div class="lm-status-bar">
         <div>
-          <strong>{boundManual ? `已手动绑定：${boundManual.name}` : '当前模式：自动匹配最佳歌词来源'}</strong>
-          {#if enrichmentNote}<small>{enrichmentNote}</small>{/if}
+          <strong>{boundManual ? t(`已手动绑定：${boundManual.name}`) : t('当前模式：自动匹配最佳歌词来源')}</strong>
+          {#if enrichmentNote}<small>{t(enrichmentNote)}</small>{/if}
         </div>
         <div class="lm-status-actions">
           {#if boundManual}
@@ -305,7 +305,7 @@
           <h3>{t('手动搜索原歌词（LRCLIB · Unison）')}</h3>
           <button class="lm-link-btn" disabled={betterBusy} onclick={openBetterAuth}>
             <ShieldCheck size={13} />
-            <span>{betterBusy ? '等待浏览器验证…' : betterAuth.authorized ? 'Better Lyrics 已验证 ✓' : '在浏览器验证 Better Lyrics'}</span>
+            <span>{betterBusy ? t('等待浏览器验证…') : betterAuth.authorized ? t('Better Lyrics 已验证 ✓') : t('在浏览器验证 Better Lyrics')}</span>
             <ExternalLink size={12} />
           </button>
         </div>

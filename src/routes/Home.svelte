@@ -793,19 +793,27 @@
       shortcuts = loadStoredShortcuts();
     };
     const onPlaylistsSync = (e: Event) => {
-      const detail = (e as CustomEvent<Card[]>).detail;
-      if (Array.isArray(detail) && detail.length > 0) {
-        library = detail.map(c => ({
+      const cards = (e as CustomEvent<Card[]>).detail;
+      if (Array.isArray(cards) && cards.length > 0) {
+        library = cards.map(c => ({
           ...c,
           kind: 'playlist',
           id: c.id.startsWith('VL') ? c.id : 'VL' + c.id,
         }));
+        if (detail) {
+          const curBare = detail.id.replace(/^(?:VL)+/, '');
+          const updated = library.find(c => c.id.replace(/^(?:VL)+/, '') === curBare);
+          if (updated && updated.detail !== detail.detail) {
+            detail = { ...detail, detail: updated.detail, cover: updated.cover || detail.cover };
+            void openCollection(detail);
+          }
+        }
       }
     };
     const onPlaylistMutated = (e: Event) => {
       const id = (e as CustomEvent<{ id?: string }>).detail?.id;
-      if (id && collection && collection.id.replace(/^VL/, '') === id.replace(/^VL/, '')) {
-        void openCollection(collection);
+      if (id && detail && detail.id.replace(/^VL/, '') === id.replace(/^VL/, '')) {
+        void openCollection(detail);
       }
     };
     window.addEventListener('ytm-playlists-updated', onPlaylistsSync);
@@ -968,7 +976,7 @@
           while (nextTok && pages < 24 && !seen.has(nextTok) && t === token) {
             seen.add(nextTok);
             try {
-              const more = await invoke<PageRes>('collection_page', {
+              const more: PageRes = await invoke<PageRes>('collection_page', {
                 id: c.id,
                 continuation: nextTok,
                 headerArtist: page1.headerArtist || '',

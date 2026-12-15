@@ -5,13 +5,16 @@
   import {
     Disc3,
     Languages,
+    Maximize2,
     Mic2,
     Minimize2,
+    Monitor,
     Pause,
     Play,
     SkipBack,
     SkipForward,
     Sparkles,
+    Sun,
     Type,
     Waves,
   } from '@lucide/svelte';
@@ -90,11 +93,81 @@
   } = $props();
 
   type VizMode = 'bars' | 'wave' | 'ring';
+  type MonitorInfo = { index: number; name: string; width: number; height: number; x: number; y: number; isCurrent: boolean };
   let vizMode = $state<VizMode>('bars');
   let vinylMode = $state(true);
+  let ambientBoost = $state(true);
   let pitchStudioOpen = $state(false);
+  let chromeHidden = $state(false);
+  let hoveringChrome = $state(false);
+  let monitors = $state<MonitorInfo[]>([]);
+  let activeMonitorIdx = $state(0);
+  let isFullscreen = $state(false);
+  let displayChanged = $state(false);
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function scheduleHideChrome() {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (!hoveringChrome && !pitchStudioOpen) {
+        chromeHidden = true;
+      }
+    }, 3200);
+  }
+
+  function pokeChrome() {
+    if (chromeHidden) chromeHidden = false;
+    scheduleHideChrome();
+  }
+
+  async function refreshMonitors() {
+    if (!isTauri()) return;
+    try {
+      const list = await invoke<MonitorInfo[]>('list_monitors');
+      monitors = Array.isArray(list) ? list : [];
+      const cur = monitors.findIndex(m => m.isCurrent);
+      activeMonitorIdx = cur >= 0 ? cur : 0;
+    } catch {
+      monitors = [];
+    }
+  }
+
+  async function switchMonitor() {
+    if (!isTauri() || monitors.length < 2) return;
+    const nextIdx = (activeMonitorIdx + 1) % monitors.length;
+    try {
+      await invoke('immersive_display_mode', { monitorIndex: nextIdx, fullscreen: true });
+      activeMonitorIdx = nextIdx;
+      isFullscreen = true;
+      displayChanged = true;
+      pokeChrome();
+    } catch {}
+  }
+
+  async function toggleFullscreenDisplay() {
+    if (!isTauri()) return;
+    const nextFs = !isFullscreen;
+    try {
+      await invoke('immersive_display_mode', {
+        monitorIndex: nextFs ? activeMonitorIdx : null,
+        fullscreen: nextFs,
+      });
+      isFullscreen = nextFs;
+      displayChanged = nextFs;
+      pokeChrome();
+    } catch {}
+  }
+
   $effect(() => {
     if (initialPitchStudio) pitchStudioOpen = true;
+  });
+  $effect(() => {
+    if (pitchStudioOpen) {
+      chromeHidden = false;
+      if (idleTimer) clearTimeout(idleTimer);
+    } else {
+      scheduleHideChrome();
+    }
   });
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let lyricBoxEl = $state<HTMLDivElement | null>(null);
@@ -338,6 +411,11 @@
     window.scrollTo(0, 0);
     window.addEventListener('keydown', onKey);
     document.addEventListener('visibilitychange', onVis);
+    scheduleHideChrome();
+    if (isTauri()) {
+      void invoke('set_floating_widgets_suppressed', { suppressed: true }).catch(() => {});
+      void refreshMonitors();
+    }
     void pollRealSpectrum();
     pollTimer = window.setInterval(() => {
       if (playing && !document.hidden) void pollRealSpectrum();
@@ -348,19 +426,49 @@
   onDestroy(() => {
     window.removeEventListener('keydown', onKey);
     document.removeEventListener('visibilitychange', onVis);
+    if (idleTimer) clearTimeout(idleTimer);
     if (pollTimer) clearInterval(pollTimer);
     if (rafId) cancelAnimationFrame(rafId);
-    if (isTauri()) void invoke('spectrum_stop').catch(() => {});
+    if (isTauri()) {
+      void invoke('spectrum_stop').catch(() => {});
+      void invoke('set_floating_widgets_suppressed', { suppressed: false }).catch(() => {});
+      if (displayChanged) {
+        void invoke('immersive_display_mode', { monitorIndex: null, fullscreen: false }).catch(() => {});
+      }
+    }
   });
 </script>
 
-<div class="imm-root" class:under-titlebar={hasTitlebar} class:has-pitch={pitchStudioOpen && !!songId} role="dialog" aria-modal="true" aria-label={t('全屏沉浸模式')}>
+<div
+  class="imm-root" tabindex="-1"
+  class:under-titlebar={hasTitlebar && !isFullscreen}
+  class:has-pitch={pitchStudioOpen && !!songId}
+  class:chrome-hidden={chromeHidden}
+  class:ambient-boost={ambientBoost}
+  style:--bass={bassPulse.toFixed(3)}
+  onpointermove={pokeChrome}
+  onpointerdown={pokeChrome}
+  role="dialog"
+  aria-modal="true"
+  aria-label={t('全屏沉浸模式')}
+>
   <div class="imm-bg">
     <SmoothBackdrop src={artwork} />
   </div>
+  {#if ambientBoost && artwork}
+    <div class="imm-ambient-rig" aria-hidden="true">
+      <div class="imm-aurora imm-aurora-a" style:background-image={`url("${artwork}")`}></div>
+      <div class="imm-aurora imm-aurora-b" style:background-image={`url("${artwork}")`}></div>
+      <div class="imm-edge-glow"></div>
+    </div>
+  {/if}
   <div class="imm-scrim"></div>
 
-  <header class="imm-top">
+  <header
+    class="imm-top" role="group"
+    onpointerenter={() => { hoveringChrome = true; pokeChrome(); }}
+    onpointerleave={() => { hoveringChrome = false; scheduleHideChrome(); }}
+  >
     <div class="imm-brand">
       <Sparkles size={15} />
       <span>{t('沉浸流体模式')}</span>
@@ -378,6 +486,10 @@
           <span>{t('译文')}</span>
         </button>
       {/if}
+      <button type="button" class="imm-pill" class:active={ambientBoost} onclick={() => (ambientBoost = !ambientBoost)}>
+        <Sun size={14} />
+        <span>{t('氛围灯')}</span>
+      </button>
       <button type="button" class="imm-pill" onclick={() => (vinylMode = !vinylMode)}>
         <Disc3 size={14} />
         <span>{vinylMode ? t('黑胶唱片') : t('专辑封面')}</span>
@@ -389,6 +501,16 @@
       >
         <Waves size={14} />
         <span>{vizMode === 'bars' ? t('柱状频谱') : vizMode === 'wave' ? t('流光波形') : t('环形律动')}</span>
+      </button>
+      {#if monitors.length > 1}
+        <button type="button" class="imm-pill" class:active={displayChanged} onclick={switchMonitor} title={t('将沉浸模式挂到另一块屏幕全屏显示')}>
+          <Monitor size={14} />
+          <span>{t('切到副屏')} ({activeMonitorIdx + 1}/{monitors.length})</span>
+        </button>
+      {/if}
+      <button type="button" class="imm-pill" class:active={isFullscreen} onclick={toggleFullscreenDisplay}>
+        <Maximize2 size={14} />
+        <span>{isFullscreen ? t('退出全屏') : t('全屏')}</span>
       </button>
       {#if songId}
         <button type="button" class="imm-pill" class:active={pitchStudioOpen} onclick={() => (pitchStudioOpen = !pitchStudioOpen)}>
@@ -424,20 +546,30 @@
   <div class="imm-stage">
     <div class="imm-left">
       {#key songId || title}
-        <div
-          class="imm-art-wrap imm-track-in"
-          class:vinyl={vinylMode}
-          class:spinning={vinylMode && playing}
-          style:transform={`scale(${(1 + bassPulse * 0.055).toFixed(3)})`}
-        >
-          {#if artwork}
-            <img src={artwork} alt={title} class="imm-art" referrerpolicy="no-referrer" />
-          {:else}
-            <div class="imm-art fallback">♪</div>
+        <div class="imm-art-stage">
+          {#if ambientBoost && artwork}
+            <div
+              class="imm-art-halo"
+              style:background-image={`url("${artwork}")`}
+              style:transform={`scale(${(1.24 + bassPulse * 0.34).toFixed(3)})`}
+              style:opacity={(0.52 + bassPulse * 0.42).toFixed(3)}
+            ></div>
           {/if}
-          {#if vinylMode}
-            <div class="imm-spindle"></div>
-          {/if}
+          <div
+            class="imm-art-wrap imm-track-in"
+            class:vinyl={vinylMode}
+            class:spinning={vinylMode && playing}
+            style:transform={`scale(${(1 + bassPulse * 0.055).toFixed(3)})`}
+          >
+            {#if artwork}
+              <img src={artwork} alt={title} class="imm-art" referrerpolicy="no-referrer" />
+            {:else}
+              <div class="imm-art fallback">♪</div>
+            {/if}
+            {#if vinylMode}
+              <div class="imm-spindle"></div>
+            {/if}
+          </div>
         </div>
         <div class="imm-meta imm-track-in">
           <h1>{title || t('等待播放')}</h1>
@@ -504,7 +636,11 @@
     </div>
   </div>
 
-  <footer class="imm-controls">
+  <footer
+    class="imm-controls"
+    onpointerenter={() => { hoveringChrome = true; pokeChrome(); }}
+    onpointerleave={() => { hoveringChrome = false; scheduleHideChrome(); }}
+  >
     <div class="imm-progress">
       <span>{fmt(position)}</span>
       <input
@@ -601,7 +737,10 @@
   .imm-scrim {
     position: absolute;
     inset: 0;
-    background: radial-gradient(circle at 25% 40%, rgba(0, 0, 0, 0.2), rgba(7, 9, 14, 0.78));
+    z-index: 1;
+    background:
+      linear-gradient(90deg, rgba(6, 8, 14, 0.24) 0%, rgba(6, 8, 14, 0.48) 46%, rgba(6, 8, 14, 0.62) 100%),
+      radial-gradient(circle at 26% 44%, rgba(6, 8, 14, 0.14), rgba(6, 8, 14, 0.72));
     pointer-events: none;
   }
   .imm-top, .imm-stage, .imm-controls {
@@ -614,7 +753,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 12px 24px 8px;
+    padding: 12px 24px 12px;
+    background: linear-gradient(to bottom, rgba(6, 8, 14, 0.62) 0%, transparent 100%);
   }
   .imm-pitch-wrap {
     flex: none;
@@ -628,7 +768,8 @@
     gap: 8px;
     font-size: 13px;
     font-weight: 700;
-    opacity: 0.85;
+    opacity: 0.94;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
   }
   .imm-top-actions {
     display: flex;
@@ -641,16 +782,17 @@
     gap: 6px;
     padding: 7px 14px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(10, 12, 18, 0.48);
     color: #fff;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    backdrop-filter: blur(12px);
+    backdrop-filter: blur(14px);
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
   }
   .imm-pill.active, .imm-pill:hover {
-    background: rgba(255, 255, 255, 0.22);
+    background: rgba(16, 20, 30, 0.72);
     border-color: var(--accent, #1ed760);
   }
   .imm-stage {
@@ -748,12 +890,15 @@
     margin: 0;
     font-size: clamp(20px, 2.2vw, 30px);
     font-weight: 800;
-    line-height: 1.2;
+    line-height: 1.22;
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.68), 0 1px 3px rgba(0, 0, 0, 0.85);
   }
   .imm-meta p {
     margin: 5px 0 0;
     font-size: 14px;
-    opacity: 0.74;
+    color: rgba(255, 255, 255, 0.88);
+    opacity: 1;
+    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.72);
   }
   .imm-spectrum {
     width: min(440px, 100%);
@@ -781,63 +926,77 @@
     text-align: left;
     border: 0;
     background: transparent;
-    color: rgba(255, 255, 255, 0.38);
+    color: rgba(255, 255, 255, 0.58);
     cursor: pointer;
-    padding: 4px 0;
+    padding: 5px 0;
     display: flex;
     flex-direction: column;
     gap: 5px;
     transition: transform 0.25s ease, color 0.25s ease, opacity 0.25s ease;
     transform-origin: left center;
+    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.62);
   }
-  .imm-line.past { opacity: 0.52; }
+  .imm-line.past { opacity: 0.68; }
   .imm-line.active {
     color: #fff;
     opacity: 1;
     transform: scale(1.05);
+    text-shadow: 0 2px 18px rgba(0, 0, 0, 0.76), 0 1px 3px rgba(0, 0, 0, 0.9);
   }
   .imm-line-main {
     font-size: clamp(20px, 2.1vw, 32px);
     font-weight: 800;
-    line-height: 1.28;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
   }
   .imm-line-rom {
     font-size: clamp(13px, 1.25vw, 18px);
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.68);
-    line-height: 1.35;
+    color: rgba(255, 255, 255, 0.80);
+    line-height: 1.38;
+  }
+  .imm-line.active .imm-line-rom {
+    color: rgba(255, 255, 255, 0.94);
   }
   .imm-line-sub {
-    font-size: clamp(13px, 1.2vw, 17px);
-    opacity: 0.72;
+    font-size: clamp(13.5px, 1.25vw, 17.5px);
+    color: rgba(255, 255, 255, 0.78);
+    opacity: 1;
     font-weight: 500;
+    line-height: 1.4;
+  }
+  .imm-line.active .imm-line-sub {
+    color: rgba(255, 255, 255, 0.94);
   }
   .imm-word {
     color: transparent;
+    text-shadow: none !important;
     background: linear-gradient(
       to right,
-      var(--accent, #1ed760) var(--wfill, 0%),
-      rgba(255, 255, 255, 0.42) var(--wfill, 0%)
+      color-mix(in srgb, var(--accent, #1ed760) 58%, #ffffff) var(--wfill, 0%),
+      rgba(255, 255, 255, 0.68) var(--wfill, 0%)
     );
     -webkit-background-clip: text;
     background-clip: text;
+    filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55));
     transition: filter 0.14s ease;
   }
   .imm-word.enhanced[data-singing="true"] {
-    filter: drop-shadow(0 0 10px color-mix(in srgb, var(--accent, #1ed760) 65%, transparent));
+    filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.6)) drop-shadow(0 0 14px color-mix(in srgb, var(--accent, #1ed760) 75%, #ffffff));
   }
   .imm-no-lyric {
     font-size: 20px;
-    opacity: 0.55;
+    opacity: 0.78;
     text-align: center;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
   }
   .imm-controls {
     flex: none;
-    padding: 10px 44px 18px;
+    padding: 12px 44px 18px;
     display: flex;
     flex-direction: column;
     gap: 8px;
-    background: linear-gradient(to top, rgba(7, 9, 14, 0.85) 60%, transparent 100%);
+    background: linear-gradient(to top, rgba(6, 8, 14, 0.88) 62%, transparent 100%);
   }
   .imm-progress {
     display: grid;
@@ -845,8 +1004,9 @@
     align-items: center;
     gap: 12px;
     font-size: 12px;
-    opacity: 0.8;
+    opacity: 0.95;
     font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 5px rgba(0, 0, 0, 0.75);
   }
   .imm-progress input {
     width: 100%;
@@ -868,12 +1028,13 @@
     width: 42px;
     height: 42px;
     border-radius: 50%;
-    border: 0;
-    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(10, 12, 18, 0.48);
     color: #fff;
     display: grid;
     place-items: center;
     cursor: pointer;
+    backdrop-filter: blur(12px);
   }
   .imm-ctl.play {
     width: 54px;
@@ -1070,5 +1231,124 @@
   :global([data-theme="air-glass-dark"]) .imm-ctl.play { background: #f5f6f8; color: #0e1014; border-color: #f5f6f8; }
   :global([data-theme="air-glass-dark"]) .imm-controls {
     background: linear-gradient(to top, rgba(14, 16, 20, 0.95) 62%, transparent 100%);
+  }
+
+  /* Auto-hide top bar & bottom playback controls on idle */
+  .imm-top,
+  .imm-controls {
+    transition: opacity 0.42s ease, transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .imm-root.chrome-hidden {
+    cursor: none;
+  }
+  .imm-root.chrome-hidden .imm-top {
+    opacity: 0;
+    transform: translateY(-100%);
+    pointer-events: none;
+  }
+  .imm-root.chrome-hidden .imm-controls {
+    opacity: 0;
+    transform: translateY(100%);
+    pointer-events: none;
+  }
+
+  /* Enhanced multi-layer Immersive Ambilight (behind readability scrim) */
+  .imm-root.ambient-boost .imm-bg {
+    filter: blur(54px) saturate(2.85) brightness(0.84);
+  }
+  .imm-ambient-rig {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 0;
+  }
+  .imm-aurora {
+    position: absolute;
+    width: 84vmax;
+    height: 84vmax;
+    border-radius: 50%;
+    background-size: cover;
+    background-position: center;
+    filter: blur(78px) saturate(3.1) brightness(1.22);
+    mix-blend-mode: screen;
+    opacity: calc(0.52 + var(--bass, 0) * 0.40);
+    will-change: transform, opacity;
+  }
+  .imm-aurora-a {
+    top: -20vmax;
+    left: -12vmax;
+    animation: immAuroraA 18s ease-in-out infinite alternate;
+  }
+  .imm-aurora-b {
+    right: -14vmax;
+    bottom: -20vmax;
+    animation: immAuroraB 22s ease-in-out infinite alternate;
+  }
+  @keyframes immAuroraA {
+    0% { transform: translate(0, 0) scale(1.04) rotate(0deg); }
+    100% { transform: translate(14vw, 12vh) scale(1.24) rotate(28deg); }
+  }
+  @keyframes immAuroraB {
+    0% { transform: translate(0, 0) scale(1.1) rotate(0deg); }
+    100% { transform: translate(-14vw, -12vh) scale(1.28) rotate(-30deg); }
+  }
+  .imm-edge-glow {
+    position: absolute;
+    inset: 0;
+    box-shadow:
+      inset 0 0 calc(130px + var(--bass, 0) * 110px) color-mix(in srgb, var(--accent, #1ed760) 56%, transparent),
+      inset 0 0 calc(230px + var(--bass, 0) * 90px) color-mix(in srgb, var(--accent, #1ed760) 28%, transparent);
+    transition: box-shadow 0.1s ease-out;
+  }
+  .imm-art-stage {
+    position: relative;
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+  .imm-art-halo {
+    position: absolute;
+    inset: -34px;
+    border-radius: 50%;
+    background-size: cover;
+    background-position: center;
+    filter: blur(50px) saturate(3.1) brightness(1.3);
+    z-index: 0;
+    pointer-events: none;
+    transition: transform 0.09s ease-out, opacity 0.09s ease-out;
+  }
+  .imm-art-stage .imm-art-wrap {
+    position: relative;
+    z-index: 1;
+  }
+  :global([data-theme="warm-ivory"]) .imm-top,
+  :global([data-theme="air-glass"]) .imm-top {
+    background: none;
+  }
+  :global([data-theme="warm-ivory"]) :is(.imm-brand, .imm-meta h1, .imm-meta p, .imm-line, .imm-line.active, .imm-pill, .imm-progress, .imm-no-lyric),
+  :global([data-theme="air-glass"]) :is(.imm-brand, .imm-meta h1, .imm-meta p, .imm-line, .imm-line.active, .imm-pill, .imm-progress, .imm-no-lyric) {
+    text-shadow: none;
+  }
+  :global([data-theme="warm-ivory"]) .imm-word,
+  :global([data-theme="air-glass"]) .imm-word {
+    filter: none;
+  }
+  :global([data-theme="warm-ivory"]) .imm-aurora,
+  :global([data-theme="air-glass"]) .imm-aurora {
+    mix-blend-mode: multiply;
+    filter: blur(92px) saturate(2.1) brightness(1.04);
+    opacity: calc(0.22 + var(--bass, 0) * 0.18);
+  }
+  :global([data-theme="warm-ivory"]) .imm-art-halo,
+  :global([data-theme="air-glass"]) .imm-art-halo {
+    filter: blur(48px) saturate(2.2) brightness(1.04);
+    opacity: calc(0.42 + var(--bass, 0) * 0.28) !important;
+  }
+  :global([data-theme="warm-ivory"]) .imm-edge-glow,
+  :global([data-theme="air-glass"]) .imm-edge-glow {
+    box-shadow:
+      inset 0 0 calc(96px + var(--bass, 0) * 70px) color-mix(in srgb, var(--clay, var(--accent, #c25937)) 26%, transparent),
+      inset 0 0 170px color-mix(in srgb, var(--clay, var(--accent, #c25937)) 12%, transparent);
   }
 </style>

@@ -22,7 +22,7 @@
   import ContextMenu from './ContextMenu.svelte';
   import { contextTrigger, registerContextMenuListener, showCollectionContextMenu, showTrackContextMenu, type ContextMenuItem, type ContextMenuRequest } from './context-menu';
   import { matchShortcut } from './shortcuts';
-  import { cachedLyrics, clearLyricsCache, enabledOnlineProviders, fetchLyrics, freshLyrics, lyricsCacheStats, lyricPreferences, prefetchLyrics, readLyricSettings, saveLyricPreferences, sortLyrics, storeLyricSettings, type LyricLine, type LyricSettings, type LyricVersion, type TimedWord } from './lyrics-store';
+  import { cachedLyrics, clearLyricsCache, invalidateLyrics, enabledOnlineProviders, fetchLyrics, mergeLyrics, freshLyrics, lyricsCacheStats, lyricPreferences, prefetchLyrics, readLyricSettings, saveLyricPreferences, sortLyrics, cleanLyricLines, storeLyricSettings, type LyricLine, type LyricSettings, type LyricVersion, type TimedWord } from './lyrics-store';
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { getVersion } from '@tauri-apps/api/app';
@@ -65,7 +65,7 @@
   };
   type QueuePreferences = {preventDuplicates:boolean;keepShuffle:boolean;shuffleEntireQueue:boolean};
   type Action =
-    | { type: 'toggle' | 'resume' | 'next' | 'previous' | 'cycle_repeat' | 'shuffle' | 'clear_upcoming' }
+    | { type: 'toggle' | 'pause' | 'resume' | 'next' | 'previous' | 'cycle_repeat' | 'shuffle' | 'clear_upcoming' }
     | { type: 'play' | 'seek' | 'volume' | 'remove_queue'; value: number }
     | { type:'restore_queue'; value:boolean }
     | { type:'queue_preferences'; value:QueuePreferences }
@@ -94,7 +94,7 @@
   const restoreQueue = $derived(playback.restoreQueue);
   const duration = $derived(playback.duration ?? 0);
   let revision = 0;
-  type Song = { id: string; title: string; detail: string; cover: string; coverAlternatives?: string[]; kind?: string; artistId?: string };
+  type Song = { id: string; title: string; detail: string; cover: string; coverAlternatives?: string[]; kind?: string; artistId?: string; album?: string };
   let query = $state('');
   let results = $state<Song[]>([]);
   let blockedArtists = $state<string[]>([]);
@@ -1009,6 +1009,7 @@
     try {
       localStorage.setItem('desktop-favorites',JSON.stringify(next));
       favorites = next;
+      if (isTauri()) void invoke("publish_favorites",{songs:next}).catch(() => {});
     } catch { error = '无法保存本机收藏。'; }
   }
   let homeComponent: Home;
@@ -1134,6 +1135,79 @@
       if(active)coverAccent=value??'';
     }).catch(()=>{});
     return ()=>{active=false;};
+  });
+  let kbRgbEnabled = $state(typeof localStorage !== 'undefined' && (localStorage.getItem('ytm-kb-rgb') === '1' || localStorage.getItem('ytm-kg98-rgb') === '1'));
+  let kbRhythmEnabled = $state(typeof localStorage !== 'undefined' && localStorage.getItem('ytm-kb-rhythm') === '1');
+  let kbRhythmStyle = $state(typeof localStorage !== 'undefined' ? (localStorage.getItem('ytm-kb-rhythm-style') || 'cover_pulse') : 'cover_pulse');
+  let kbSyncNonce = $state(0);
+  let lastKbSyncKey = '';
+  let lastKbRgb = $state<[number, number, number]>([64, 180, 255]);
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onToggle = (e: Event) => { kbRgbEnabled = Boolean((e as CustomEvent).detail); lastKbSyncKey = ''; };
+    const onSyncNow = () => { lastKbSyncKey = ''; kbSyncNonce += 1; };
+    const onRhythm = () => {
+      kbRhythmEnabled = localStorage.getItem('ytm-kb-rhythm') === '1';
+      kbRhythmStyle = localStorage.getItem('ytm-kb-rhythm-style') || 'cover_pulse';
+      kbSyncNonce += 1;
+    };
+    window.addEventListener('ytm-kb-rgb-toggle', onToggle);
+    window.addEventListener('ytm-kb-rgb-sync-now', onSyncNow);
+    window.addEventListener('ytm-kb-rhythm-change', onRhythm);
+    return () => {
+      window.removeEventListener('ytm-kb-rgb-toggle', onToggle);
+      window.removeEventListener('ytm-kb-rgb-sync-now', onSyncNow);
+      window.removeEventListener('ytm-kb-rhythm-change', onRhythm);
+    };
+  });
+  $effect(() => {
+    const manual = kbSyncNonce;
+    const url = accentSource;
+    const songId = activeCoverItem?.id ?? '';
+    const rhythmOn = kbRhythmEnabled;
+    const style = kbRhythmStyle;
+    if (!isTauri()) return;
+    const provider = localStorage.getItem('ytm-kb-provider') || 'auto';
+    const openrgbAddr = localStorage.getItem('ytm-kb-openrgb-addr') || '127.0.0.1:6742';
+    if (!rhythmOn) {
+      void invoke('keyboard_rgb_rhythm_config', { enabled: false, r: lastKbRgb[0], g: lastKbRgb[1], b: lastKbRgb[2], style, provider, openrgbAddr }).catch(() => {});
+    }
+    if (!url) return;
+    if (!kbRgbEnabled && !rhythmOn && manual === 0) return;
+    const syncKey = `${songId}|${url}|${manual}|${rhythmOn}|${style}`;
+    if (syncKey === lastKbSyncKey) return;
+    lastKbSyncKey = syncKey;
+    let active = true;
+    const parseHex = (hex: string): [number, number, number] | null => {
+      const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+      if (!m) return null;
+      const n = parseInt(m[1], 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    };
+    const applyHex = (hex: string | null | undefined) => {
+      if (!active || !hex) return;
+      const rgb = parseHex(hex);
+      if (!rgb) return;
+      lastKbRgb = rgb;
+      if (kbRgbEnabled || manual > 0) {
+        void invoke('keyboard_rgb_set_color', { r: rgb[0], g: rgb[1], b: rgb[2], provider, openrgbAddr }).catch(() => {});
+      }
+      if (rhythmOn) {
+        void invoke('keyboard_rgb_rhythm_config', { enabled: true, r: rgb[0], g: rgb[1], b: rgb[2], style, provider, openrgbAddr }).catch(() => {});
+      }
+    };
+    const cacheKey = `false:${url}`;
+    if (coverAccent && parseHex(coverAccent)) {
+      applyHex(coverAccent);
+    } else if (accentCache.has(cacheKey)) {
+      applyHex(accentCache.get(cacheKey));
+    } else {
+      void extractArtworkColor(url, false).then(val => {
+        if (val) accentCache.set(cacheKey, val);
+        applyHex(val);
+      }).catch(() => {});
+    }
+    return () => { active = false; };
   });
   let windowBackground = $state(false);
   $effect(()=>{
@@ -1395,6 +1469,7 @@
     users: [],
     pendingJoins: [],
     pendingSuggestions: [],
+    queue: [],
     currentTrack: null,
     isPlaying: false,
     positionMs: 0,
@@ -1580,7 +1655,7 @@
 
   $effect(() => {
     const seed = currentSongId;
-    if (!autoplay || busy || !playback.ended || !seed || radioSeed !== seed || !nextRadio || autoAttempted === seed) return;
+    if (!autoplay || busy || pending || !playback.ended || !seed || radioSeed !== seed || !nextRadio || autoAttempted === seed) return;
     autoAttempted = seed;
     void playOnline(nextRadio,false);
   });
@@ -2005,26 +2080,47 @@
       seen.add(r.id);
       return true;
     });
-    const rows = sortLyrics(combined, lyricSettings);
+    const rows = sortLyrics(combined, lyricSettings, duration);
     const merged = activeManual ? [activeManual, ...rows.filter(r => r.id !== activeManual.id)] : rows;
     return localLyrics.length ? [{id:'local', name:'本地 LRC', synced:true, lines:localLyrics}, ...merged.filter(r => r.id !== 'local')] : merged;
   });
-  const baseLyricVersion = $derived(lyricVersions.find(version => version.id === lyricSelection) ?? lyricVersions[0]);
+  const rawBaseLyricVersion = $derived(lyricVersions.find(version => version.id === lyricSelection) ?? lyricVersions[0]);
+  const baseLyricVersion = $derived(
+    rawBaseLyricVersion
+      ? {
+          ...rawBaseLyricVersion,
+          lines: cleanLyricLines(rawBaseLyricVersion.lines, playback.currentSong?.title, playback.currentSong?.artist),
+        }
+      : undefined
+  );
 
+  const enriching = new Set<string>();
   let enrichmentNonce = $state(0);
   let enrichedMap = $state<Record<string, { lines: LyricLine[]; note: string; error: string }>>({});
   const enrichmentKey = $derived.by(() => {
     if (!baseLyricVersion || !baseLyricVersion.lines.length || (!lyricSettings.translation && !lyricSettings.romanization)) {
       return '';
     }
-    const first = baseLyricVersion.lines[0]?.text?.trim().slice(0, 16) ?? '';
-    const last = baseLyricVersion.lines[baseLyricVersion.lines.length - 1]?.text?.trim().slice(0, 16) ?? '';
-    return `${currentSongId || current}::${baseLyricVersion.id}::${baseLyricVersion.lines.length}:${first}:${last}::${lyricSettings.translation}::${lyricSettings.romanization}::${enrichmentNonce}`;
+    // Timing corrections and edits in the middle of a lyric must invalidate old progress.
+    let digest = 2166136261;
+    for (const line of baseLyricVersion.lines) {
+      const text = line.time + ':' + line.text;
+      for (let i = 0; i < text.length; i++) digest = Math.imul(digest ^ text.charCodeAt(i), 16777619);
+    }
+    return [currentSongId || current, baseLyricVersion.id, digest, lyricSettings.translation,
+      lyricSettings.romanization, enrichmentNonce].join('::');
   });
   const currentEnrichment = $derived(enrichmentKey ? enrichedMap[enrichmentKey] : undefined);
   const lyricVersion = $derived(
     baseLyricVersion
-      ? (currentEnrichment?.lines?.length ? { ...baseLyricVersion, lines: currentEnrichment.lines } : baseLyricVersion)
+      ? (currentEnrichment?.lines?.length
+          ? {
+              ...baseLyricVersion,
+              lines: currentEnrichment.lines.map(l =>
+                l.text === '♪ ♪ ♪' ? { time: l.time, text: l.text } : l
+              ),
+            }
+          : baseLyricVersion)
       : undefined
   );
 
@@ -2062,8 +2158,7 @@
   }
 
   function refreshLyricsFromSource() {
-    clearLyricsCache();
-    enrichedMap = {};
+    if (currentSongId) invalidateLyrics(currentSongId);
     autoRecoveredLyricsFor = '';
     enrichmentNonce += 1;
     lyricRefreshNonce += 1;
@@ -2094,16 +2189,21 @@
   // Enrich lyrics with NetEase / AI API / Unison / Google translation & romanization
   $effect(() => {
     const key = enrichmentKey;
-    const base = baseLyricVersion;
-    if (!key || !base || !base.lines.length || !isTauri() || enrichedMap[key]) return;
+    const base = untrack(() => baseLyricVersion);
+    if (!key || !base || !base.lines.length || !isTauri() || untrack(() => enrichedMap[key])) return;
+    // Avoid buying translations for provisional sources during progressive selection.
+    const provisional = lyricsLoading && lyricSelection === 'auto' && base.id !== 'local' && !base.id.startsWith('legacy:');
     const song = untrack(() => playback.currentSong ?? selected);
     const title = song?.title ?? (current || '');
     const artist = (song?.detail ?? '').split(/\s*[•·]\s*/)[0]?.trim() || '';
     const wantT = lyricSettings.translation;
     const wantR = lyricSettings.romanization;
-    let active = true;
-    void invoke<{ lines: LyricLine[]; sources: string[]; note: string; error: string }>('enrich_lyrics', {
-      videoId: currentSongId,
+    const videoId = currentSongId;
+    const timer = setTimeout(() => {
+      if (key !== enrichmentKey || enriching.has(key) || enrichedMap[key]) return;
+      enriching.add(key);
+      void invoke<{ lines: LyricLine[]; sources: string[]; note: string; error: string }>('enrich_lyrics', {
+      videoId,
       versionId: base.id,
       title,
       artist,
@@ -2113,12 +2213,14 @@
       progressKey: key,
     })
       .then(res => {
-        if (active && res?.lines) {
-          enrichedMap = { ...enrichedMap, [key]: { lines: res.lines, note: res.note, error: res.error } };
+        if (key === enrichmentKey && res?.lines) {
+          enrichedMap = { ...Object.fromEntries(Object.entries(enrichedMap).slice(-15)), [key]: { lines: res.lines, note: res.note, error: res.error } };
         }
       })
-      .catch(() => {});
-    return () => { active = false; };
+      .catch(() => {})
+      .finally(() => enriching.delete(key));
+    }, provisional ? 1200 : 0);
+    return () => clearTimeout(timer);
   });
 
   // Real-time Audio Quality detection
@@ -2252,6 +2354,7 @@
     const pos = Math.max(0, clock.position + elapsed * clock.rate - lyricOffset);
     void invoke('overlay_sync', {
       payload: {
+        songId: currentSongId || current,
         title,
         artist,
         playing: currentlyPlaying,
@@ -2349,7 +2452,6 @@
 
   let onlineLyricsSongId = '';
   let autoRecoveredLyricsFor = '';
-  let lastLyricsFetchKey = '';
   let lastHandledRefreshNonce = 0;
 
   $effect(() => {
@@ -2360,11 +2462,10 @@
     const cached = id ? cachedLyrics(id) : undefined;
     if (id !== onlineLyricsSongId) {
       onlineLyricsSongId = id;
-      lastLyricsFetchKey = '';
       onlineLyrics = cached?.rows ?? [];
       onlineLyricsOwner = cached?.rows?.length ? id : '';
       autoRecoveredLyricsFor = '';
-    } else if (cached?.rows?.length && (!onlineLyrics.length || onlineLyricsOwner !== id)) {
+    } else if (cached?.rows?.length && untrack(() => !onlineLyrics.length || onlineLyricsOwner !== id)) {
       onlineLyrics = cached.rows;
       onlineLyricsOwner = id;
     }
@@ -2373,14 +2474,16 @@
       lyricsLoading = false;
       return;
     }
-    const fetchKey = `${id}:${providers.join(',')}:${refreshNonce}`;
-    if (fetchKey === lastLyricsFetchKey) return;
     if (!song) return;
     lastHandledRefreshNonce = refreshNonce;
-    lastLyricsFetchKey = fetchKey;
     let active = true;
     lyricsLoading = true;
-    void fetchLyrics(song, untrack(() => duration || null), providers, force).then(rows => {
+    const progress = (rows: LyricVersion[]) => untrack(() => {
+      if (!active || currentSongId !== id) return;
+      onlineLyrics = mergeLyrics(rows, onlineLyricsOwner === id ? onlineLyrics : []);
+      onlineLyricsOwner = id;
+    });
+    void fetchLyrics(song, untrack(() => duration || null), providers, force, progress).then(rows => {
       if (active && currentSongId === id && rows.length) {
         onlineLyrics = rows;
         onlineLyricsOwner = id;
@@ -2475,7 +2578,7 @@
             title: song.title,
             artist: song.detail ?? '',
             album: song.album ?? '',
-            artwork: song.artwork ?? '',
+            artwork: song.cover ?? '',
             lrc: lrcText,
           });
           downloads = [...downloads, song];
@@ -2736,24 +2839,37 @@
     }
   }
 
+  let selectionRevision = 0;
+  async function selectOnline(song: Song, task: () => Promise<Snapshot>, expand: boolean) {
+    if (busy) return;
+    const request = ++selectionRevision;
+    revision++;
+    selected = song;
+    pending = song.title;
+    error = '';
+    dismissedPlaybackError = null;
+    try {
+      const state = await task();
+      if (request !== selectionRevision) return;
+      lastPlayed = null;
+      revision++;
+      updatePlayback(state, false);
+      if (expand && appearance.expandOnPlay) { panel = 'lyrics'; openNow(); }
+    } catch (reason) {
+      if (request === selectionRevision && String(reason) !== '已切换至其他歌曲') error = String(reason);
+    } finally {
+      if (request === selectionRevision) { pending = ''; selected = null; }
+    }
+  }
+
   function playOnline(song: Song, expand = true) {
     if (remoteStatus?.connectedHost && isTauri()) {
       void commandRemote('play-track', song.id);
       showToast(`已在「${remoteStatus.connectedHost.name}」点播 ${song.title}`);
       return Promise.resolve();
     }
-    return run(async () => {
-      pending = song.title;
-      downloadMessage = '';
-      selected = song;
-      try {
-        const next = await invoke<Snapshot>('play_online_song', { song });
-        lastPlayed = null;
-        selected = null;
-        if (expand && appearance.expandOnPlay) { panel = 'lyrics'; openNow(); }
-        return next;
-      } finally { pending = ''; selected = null; }
-    });
+    downloadMessage = '';
+    return selectOnline(song, () => invoke<Snapshot>('play_online_song', { song }), expand);
   }
 
   function queueSongs(songs: Song[], mode: 'play'|'next'|'append', index = 0, shuffle = false) {
@@ -2785,21 +2901,8 @@
           return null;
         });
     }
-    if (busy) return;
-    return run(async () => {
-      selected = clean[start];
-      pending = selected.title;
-      try {
-        const next = await invoke<Snapshot>('queue_collection', { songs: clean, mode, index: start, shuffle });
-        lastPlayed = null;
-        selected = null;
-        if (appearance.expandOnPlay) { panel = 'lyrics'; openNow(); }
-        return next;
-      } finally {
-        pending = '';
-        selected = null;
-      }
-    });
+    return selectOnline(clean[start], () =>
+      invoke<Snapshot>('queue_collection', { songs: clean, mode, index: start, shuffle }), true);
   }
 
   onMount(() => {
@@ -2915,6 +3018,19 @@
         scheduleRefresh();
       }
     };
+    const syncListeners = isTauri() ? [
+      listen<Song[]>('favorites-synced', ({payload}) => {
+        const merged = [...favorites, ...payload.filter(s => !favoriteIds.has(s.id))];
+        try {
+          localStorage.setItem('desktop-favorites', JSON.stringify(merged));
+          favorites = merged;
+        } catch { error = '无法保存本机收藏。'; }
+      }),
+      listen<{id:string;key:string}>('desktop-lyric-selected', ({payload}) => {
+        if (payload.id === currentSongId) setLyricPreferences(payload.key || 'auto', lyricOffset);
+      })
+    ] : [];
+    if (isTauri()) void invoke('publish_favorites', {songs:favorites}).catch(() => {});
     let unlistenBgOverlay: Promise<() => void> | null = isTauri()
       ? listen('overlay-bg-refresh', () => {
           void refresh(true);
@@ -2954,13 +3070,19 @@
     }, 1500);
     const playlistPollTimer = window.setInterval(() => {
       if (!closed && !document.hidden) void syncAccountPlaylists(true);
-    }, 5 * 60 * 1000);
+    }, 2 * 60 * 1000);
     const onFocusPlaylistSync = () => {
-      if (!closed && Date.now() - lastPlaylistSyncAt > 60_000) {
+      if (!closed && Date.now() - lastPlaylistSyncAt > 30_000) {
+        void syncAccountPlaylists(true);
+      }
+    };
+    const onRequestPlaylistSync = () => {
+      if (!closed && Date.now() - lastPlaylistSyncAt > 15_000) {
         void syncAccountPlaylists(true);
       }
     };
     window.addEventListener('focus', onFocusPlaylistSync);
+    window.addEventListener('ytm-request-playlist-sync', onRequestPlaylistSync);
     return () => {
       closed = true;
       window.clearTimeout(timer);
@@ -2969,6 +3091,9 @@
       window.clearTimeout(playlistInitTimer);
       window.clearInterval(playlistPollTimer);
       window.removeEventListener('focus', onFocusPlaylistSync);
+      window.removeEventListener('ytm-request-playlist-sync', onRequestPlaylistSync);
+      for (const f of syncListeners) void f.then(off => off());
+      void unlistenBgOverlay?.then(off => off());
       document.removeEventListener('visibilitychange', onVis);
       unlistenPower?.();
       unlistenLtSync?.();
@@ -3076,6 +3201,7 @@
       let mapped: { action: string; id?: string; value?: number } | undefined;
       switch (command.type) {
         case 'toggle': mapped = { action: remoteStatus.snapshot?.playing ? 'pause' : 'resume' }; break;
+        case 'pause': mapped = { action: 'pause' }; break;
         case 'resume': mapped = { action: 'resume' }; break;
         case 'next': mapped = { action: 'next' }; break;
         case 'previous': mapped = { action: 'previous' }; break;
@@ -3089,6 +3215,11 @@
       }
     }
     if (command.type === 'next' && !playback.hasNext && nextRadio) return playOnline(nextRadio);
+    if (!busy && pending && ['next', 'previous', 'play', 'pause'].includes(command.type)) {
+      selectionRevision++;
+      pending = '';
+      selected = null;
+    }
     const upcoming = command.type === 'next' ? playback.nextSong : undefined;
     return run(async () => {
       if (upcoming) { selected = upcoming; pending = upcoming.title; }
@@ -4128,7 +4259,7 @@
                 <Music2 size={34}/>
                 <p>{pending || lyricsLoading ? t('正在加载歌词…') : t('暂无歌词')}</p>
                 {#if currentSongId && !lyricsLoading}
-                  <button class="pill lyric-pill" onclick={() => { clearLyricsCache(); autoRecoveredLyricsFor = ''; lyricRefreshNonce += 1; }}>
+                  <button class="pill lyric-pill" onclick={refreshLyricsFromSource}>
                     <RotateCw size={13}/> {t('重新获取歌词')}
                   </button>
                 {/if}
@@ -4136,8 +4267,8 @@
               </div>
             {/if}
             {#if currentEnrichment?.note || currentEnrichment?.error}
-              <div class="enrichment-bar" title={currentEnrichment.error || currentEnrichment.note}>
-                <span>{currentEnrichment.error ? currentEnrichment.error : currentEnrichment.note}</span>
+              <div class="enrichment-bar" title={t(currentEnrichment.error || currentEnrichment.note || '')}>
+                <span>{t(currentEnrichment.error ? currentEnrichment.error : (currentEnrichment.note ?? ''))}</span>
               </div>
             {/if}
             <div class="lyrics-toolbar">
@@ -4687,8 +4818,8 @@
     onclose={() => (contextRequest = null)}
   />
   {#if quickSearchOpen}
-    <div class="quick-search-backdrop" role="presentation" onclick={() => (quickSearchOpen = false)}>
-      <div class="quick-search-modal" role="dialog" aria-label={t('快速搜歌')} onclick={e => e.stopPropagation()}>
+    <div class="quick-search-backdrop" role="presentation" onclick={e => { if (e.target === e.currentTarget) quickSearchOpen = false; }}>
+      <div class="quick-search-modal" role="dialog" aria-label={t('快速搜歌')} tabindex="-1">
         <div class="quick-search-head">
           <Search size={17} />
           <input
