@@ -1404,3 +1404,89 @@ button.setting-row:hover:enabled { background: var(--hover); }
     transform: scale(0.985);
   }
 }
+
+/* Offline status pill, badges, and dimming */
+.offline-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 6px 0 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 13%, var(--card));
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.offline-status-pill > svg {
+  color: var(--accent);
+  flex: none;
+}
+.weak-network-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 6px 0 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #f59e0b 45%, var(--border));
+  background: color-mix(in srgb, #f59e0b 13%, var(--card));
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.weak-network-pill > svg {
+  color: #f59e0b;
+  flex: none;
+}
+.offline-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.offline-pill-btn.ghost {
+  background: var(--card);
+  color: var(--text);
+  border-color: var(--border);
+}
+.offline-pill-btn:hover {
+  filter: brightness(1.06);
+}
+.search-track .track-name strong,
+.queue-track .queue-text strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.offline-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  flex: none;
+  line-height: 1.35;
+}
+.offline-unavailable {
+  opacity: 0.45;
+  transition: opacity 0.15s ease;
+}
+.offline-unavailable:hover {
+  opacity: 0.72;
+}

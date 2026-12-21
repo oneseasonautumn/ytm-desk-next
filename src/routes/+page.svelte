@@ -6,13 +6,14 @@
   import { applyMobileThemeAttributes, applyPalette, currentPalette, fontFamily, readAppearance, storeAppearance, type Appearance } from '../appearance';
   import { addFont, removeFont, restoreFonts } from '../appearance-fonts';
   import { readLocale, saveLocale, translate, type Locale } from '../i18n';
-  import { artworkSources } from '../artwork';
+  import { artworkSources, registerLocalCover, setLocalCoverRegistry, setOfflineArtworkPreferred } from '../artwork';
   import { extractArtworkColor } from '../color-extractor';
   import { initialTheme, storeTheme, themes } from '../themes';
   import { prefetchSong } from './prefetch-song';
-  import { artistKey, recommendationAllowed } from './recommendation';
+  import { artistKey, recommendationAllowed, trackArtist } from './recommendation';
   import { createListeningStats } from './listening-stats';
   import Home from './Home.svelte';
+  import type { OfflineBatchProgress } from './CollectionActions.svelte';
   import { restoreEqualizer } from './Equalizer.svelte';
   import type { Hotkey, HotkeyStatus } from './GlobalShortcutSettings.svelte';
   import { discordDefaults, normalizeDiscordOptions, type DiscordOptions } from './DiscordSettings.svelte';
@@ -22,13 +23,13 @@
   import ContextMenu from './ContextMenu.svelte';
   import { contextTrigger, registerContextMenuListener, showCollectionContextMenu, showTrackContextMenu, type ContextMenuItem, type ContextMenuRequest } from './context-menu';
   import { matchShortcut } from './shortcuts';
-  import { cachedLyrics, clearLyricsCache, invalidateLyrics, enabledOnlineProviders, fetchLyrics, mergeLyrics, freshLyrics, lyricsCacheStats, lyricPreferences, prefetchLyrics, readLyricSettings, saveLyricPreferences, sortLyrics, cleanLyricLines, storeLyricSettings, type LyricLine, type LyricSettings, type LyricVersion, type TimedWord } from './lyrics-store';
-  import { invoke, isTauri } from '@tauri-apps/api/core';
+  import { cachedLyrics, clearLyricsCache, invalidateLyrics, enabledOnlineProviders, fetchLyrics, mergeLyrics, freshLyrics, lyricsCacheStats, lyricPreferences, prefetchLyrics, readLyricSettings, saveLyricPreferences, sortLyrics, cleanLyricLines, hasDirtyJapanesePinyin, sanitizeJapaneseRomanization, INTERLUDE_MARK, storeLyricSettings, type LyricLine, type LyricSettings, type LyricVersion, type TimedWord } from './lyrics-store';
+  import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { getVersion } from '@tauri-apps/api/app';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { open } from '@tauri-apps/plugin-dialog';
-  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume2, X } from '@lucide/svelte';
+  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume2, Wifi, WifiOff, X } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
 
   type Snapshot = {
@@ -94,7 +95,55 @@
   const restoreQueue = $derived(playback.restoreQueue);
   const duration = $derived(playback.duration ?? 0);
   let revision = 0;
-  type Song = { id: string; title: string; detail: string; cover: string; coverAlternatives?: string[]; kind?: string; artistId?: string; album?: string };
+  type Song = { id: string; title: string; detail: string; cover: string; localCover?: string; coverAlternatives?: string[]; kind?: string; artistId?: string; album?: string };
+  type OfflineSongMeta = {
+    id: string;
+    title: string;
+    artist: string;
+    album: string;
+    artwork: string;
+    localCoverPath?: string | null;
+    hasLocalCover: boolean;
+    savedAt: number;
+    bytes: number;
+    hasLrc: boolean;
+  };
+  type NetworkConnectionInfo = {
+    effectiveType?: string;
+    rtt?: number;
+    downlink?: number;
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  };
+  function getBrowserConnection(): NetworkConnectionInfo | undefined {
+    if (typeof navigator === 'undefined') return undefined;
+    return (navigator as Navigator & { connection?: NetworkConnectionInfo }).connection;
+  }
+  function readBrowserWeakNetwork(): boolean {
+    const conn = getBrowserConnection();
+    if (!conn) return false;
+    if (conn.effectiveType && ['slow-2g', '2g', '3g'].includes(conn.effectiveType)) return true;
+    if (typeof conn.rtt === 'number' && conn.rtt >= 600) return true;
+    if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink <= 1.2) return true;
+    return false;
+  }
+  let isOnline = $state(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  let manualOfflineMode = $state(false);
+  const isOffline = $derived(!isOnline || manualOfflineMode);
+  let browserWeak = $state(readBrowserWeakNetwork());
+  let backendQuality = $state<'good' | 'poor' | 'offline'>('good');
+  const isWeakNetwork = $derived(!isOffline && (browserWeak || backendQuality === 'poor'));
+  let offlineBatch = $state<OfflineBatchProgress | null>(null);
+  let lastOfflineAutoSkipKey = '';
+  let offlineAssetsBackfilled = false;
+  $effect(() => {
+    setOfflineArtworkPreferred(isOffline);
+  });
+  $effect(() => {
+    if (isOffline && searchScope === 'online') {
+      searchScope = 'offline';
+    }
+  });
   let query = $state('');
   let results = $state<Song[]>([]);
   let blockedArtists = $state<string[]>([]);
@@ -125,6 +174,13 @@
     if (!clean) return;
     if (theater) void setTheater(false);
     settingsOpen = false;
+    if (
+      view === 'artist' &&
+      activeArtist &&
+      (isId ? activeArtist.id === clean : !activeArtist.id && activeArtist.name === clean)
+    ) {
+      return;
+    }
     const ret: View = view === 'artist' ? (activeArtist?.returnView ?? 'home') : view;
     artistStack = [
       ...artistStack,
@@ -135,6 +191,10 @@
     view = 'artist';
   }
   function goBackFromArtist() {
+    if (canGoBack) {
+      goBack();
+      return;
+    }
     if (artistStack.length > 1) {
       artistStack = artistStack.slice(0, -1);
       view = 'artist';
@@ -146,8 +206,26 @@
   }
   function openCollectionFromArtist(col: { id: string; title: string; detail: string; cover: string; coverAlternatives?: string[]; kind?: string }) {
     artistStack = [];
+    homeComponent?.showFeed();
     view = 'home';
     homeComponent?.openCollection(col);
+  }
+  function goBackFromHomeDetail() {
+    const prev = navCursor > 0 ? navHistory[navCursor - 1] : undefined;
+    if (canGoBack && prev?.view === 'home' && !prev.home.detailId) {
+      goBack();
+      return;
+    }
+    homeComponent?.showFeed();
+  }
+  function goBackFromLibraryDetail() {
+    const prev = navCursor > 0 ? navHistory[navCursor - 1] : undefined;
+    if (canGoBack && prev?.view === 'music-library' && !prev.libraryLocalId && !prev.librarySelection) {
+      goBack();
+      return;
+    }
+    libraryLocalId = '';
+    librarySelection = null;
   }
 
   type HomeNavSnap = {
@@ -158,11 +236,19 @@
     detailId: string | null;
     detail: Song | null;
   };
+  type SearchNavSnap = {
+    submitted: string;
+    scope: SearchScope;
+    tab: SearchTab;
+  };
   type NavEntry = {
     view: View;
     libraryTab: typeof libraryTab;
+    libraryLocalId: string;
+    librarySelection: Song | null;
     artistStack: typeof artistStack;
     home: HomeNavSnap;
+    search: SearchNavSnap;
   };
   let navHistory = $state<NavEntry[]>([]);
   let navCursor = $state(-1);
@@ -172,7 +258,13 @@
 
   function sameNavEntry(a: NavEntry, b: NavEntry): boolean {
     if (a.view !== b.view) return false;
-    if (a.view === 'music-library' && a.libraryTab !== b.libraryTab) return false;
+    if (a.view === 'music-library') {
+      if (
+        a.libraryTab !== b.libraryTab ||
+        a.libraryLocalId !== b.libraryLocalId ||
+        (a.librarySelection?.id ?? null) !== (b.librarySelection?.id ?? null)
+      ) return false;
+    }
     if (a.view === 'artist') {
       if (a.artistStack.length !== b.artistStack.length) return false;
       const topA = a.artistStack[a.artistStack.length - 1];
@@ -186,6 +278,13 @@
         a.home.activeMood !== b.home.activeMood ||
         a.home.expanded !== b.home.expanded ||
         a.home.detailId !== b.home.detailId
+      ) return false;
+    }
+    if (a.view === 'search') {
+      if (
+        a.search.submitted !== b.search.submitted ||
+        a.search.scope !== b.search.scope ||
+        a.search.tab !== b.search.tab
       ) return false;
     }
     return true;
@@ -203,8 +302,15 @@
     return {
       view,
       libraryTab,
+      libraryLocalId,
+      librarySelection: librarySelection ? { ...librarySelection } : null,
       artistStack: [...artistStack],
       home: { ...h },
+      search: {
+        submitted,
+        scope: searchScope,
+        tab: searchTab,
+      },
     };
   }
 
@@ -224,12 +330,31 @@
     navRestoring = true;
     try {
       if (theater) void setTheater(false);
+      if (entry.view === 'account') accountOpened = true;
       artistStack = [...entry.artistStack];
       libraryTab = entry.libraryTab;
+      libraryLocalId = entry.libraryLocalId;
+      librarySelection = entry.librarySelection ? { ...entry.librarySelection } : null;
       view = entry.view;
-      homeComponent?.restoreNavSnapshot?.(entry.home);
+      if (entry.view === 'home') {
+        homeComponent?.restoreNavSnapshot?.(entry.home);
+      } else if (entry.view === 'search') {
+        const prevSubmitted = submitted;
+        const prevScope = searchScope;
+        const prevTab = searchTab;
+        searchScope = entry.search.scope;
+        if (!entry.search.submitted) {
+          clearSearchState();
+          void loadSearchMoods();
+        } else if (entry.search.submitted !== prevSubmitted || (entry.search.scope === 'online' && prevScope !== 'online')) {
+          query = entry.search.submitted;
+          void search(entry.search.submitted, entry.search.tab, true);
+        } else if (entry.search.tab !== prevTab) {
+          void selectSearchTab(entry.search.tab);
+        }
+      }
     } finally {
-      queueMicrotask(() => { navRestoring = false; });
+      void tick().then(() => { navRestoring = false; });
     }
   }
 
@@ -245,18 +370,53 @@
     applyNavEntry(navHistory[navCursor]);
   }
 
+  function isTextInputTarget(target: EventTarget | null): boolean {
+    return (
+      target instanceof HTMLElement &&
+      !!target.closest('textarea, select, [contenteditable], input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"])')
+    );
+  }
+
+  function hasBlockingModal(): boolean {
+    return (
+      settingsOpen ||
+      effectsModalOpen ||
+      lyricsManagerOpen ||
+      timingEditorOpen ||
+      lyricPosterOpen ||
+      playlistToolsOpen ||
+      listenTogetherOpen ||
+      quickSearchOpen
+    );
+  }
+
+  function hasAnyOverlay(): boolean {
+    return Boolean(contextRequest) || hasBlockingModal() || immersiveOpen || theater;
+  }
+
   function handleMouseNav(event: MouseEvent) {
     if (event.button !== 3 && event.button !== 4) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.type !== 'mouseup') return;
     if (event.button === 3) {
-      if (settingsOpen) { settingsOpen = false; return; }
+      if (contextRequest) { contextRequest = null; return; }
+      if (topMenu) { topMenu = ''; return; }
+      if (fontPopupOpen) { fontPopupOpen = false; return; }
+      if (homeComponent?.dismissTransientMenu?.()) return;
+      if (quickSearchOpen) { quickSearchOpen = false; return; }
+      if (timingEditorOpen) { timingEditorOpen = false; return; }
+      if (lyricPosterOpen) { lyricPosterOpen = false; return; }
+      if (lyricsManagerOpen) { lyricsManagerOpen = false; contextLyricsSong = null; return; }
       if (effectsModalOpen) { effectsModalOpen = false; return; }
-      if (lyricsManagerOpen) { lyricsManagerOpen = false; return; }
+      if (playlistToolsOpen) { playlistToolsOpen = false; return; }
+      if (listenTogetherOpen) { listenTogetherOpen = false; return; }
+      if (settingsOpen) { settingsOpen = false; return; }
+      if (immersiveOpen) { immersiveOpen = false; immersiveStartKaraoke = false; return; }
+      if (theater) { void setTheater(false); return; }
       goBack();
     } else if (event.button === 4) {
-      if (settingsOpen || effectsModalOpen || lyricsManagerOpen) return;
+      if (hasAnyOverlay() || topMenu || fontPopupOpen) return;
       goForward();
     }
   }
@@ -264,7 +424,14 @@
   $effect(() => {
     void view;
     void libraryTab;
+    void libraryLocalId;
+    void librarySelection?.id;
     void artistStack.length;
+    void activeArtist?.id;
+    void activeArtist?.name;
+    void submitted;
+    void searchScope;
+    void searchTab;
     if (!navRestoring) recordNav();
   });
   const libraryTracksForArtist = $derived.by(() => {
@@ -300,7 +467,7 @@
     } catch {}
   }
   async function syncAccountPlaylists(silent = true) {
-    if (!isTauri() || playlistsSyncing) return;
+    if (!isTauri() || playlistsSyncing || isOffline) return;
     playlistsSyncing = true;
     try {
       const remote = await invoke<Song[]>('account_playlists');
@@ -368,8 +535,90 @@
     try {
       const preferences = change && desktop ? {...desktop.preferences,...change} : undefined;
       desktop=await invoke<DesktopStatus>('desktop_settings',{preferences,autostart});
+      if (typeof desktop?.preferences?.offlineMode === 'boolean') {
+        manualOfflineMode = desktop.preferences.offlineMode;
+      }
     } catch (reason) { settingsMessage=String(reason); }
     finally { desktopBusy=false; }
+  }
+  async function setOfflineMode(enabled: boolean) {
+    manualOfflineMode = enabled;
+    if (desktop) {
+      desktop = { ...desktop, preferences: { ...desktop.preferences, offlineMode: enabled } };
+    }
+    if (isTauri()) {
+      try {
+        const persisted = await invoke<boolean>('set_offline_mode', { enabled });
+        manualOfflineMode = persisted;
+        if (desktop) {
+          desktop = { ...desktop, preferences: { ...desktop.preferences, offlineMode: persisted } };
+        }
+      } catch (reason) {
+        settingsMessage = String(reason);
+      }
+    }
+    showToast(manualOfflineMode ? '已开启离线模式' : '已退出离线模式');
+  }
+  async function syncOfflineSongs(allowBackfill = false) {
+    if (!isTauri()) return;
+    try {
+      const metas = await invoke<OfflineSongMeta[]>('list_offline_songs');
+      if (!Array.isArray(metas)) return;
+      const existingById = new Map(downloads.map(s => [s.id, s]));
+      const coverEntries: Record<string, string> = {};
+      const merged: Song[] = metas.map(meta => {
+        const prev = existingById.get(meta.id);
+        const localCover = meta.localCoverPath ? convertFileSrc(meta.localCoverPath) : prev?.localCover;
+        if (localCover) coverEntries[meta.id] = localCover;
+        return {
+          id: meta.id,
+          title: meta.title || prev?.title || meta.id,
+          detail: meta.artist || prev?.detail || '',
+          album: meta.album || prev?.album || '',
+          cover: meta.artwork || prev?.cover || '',
+          ...(localCover ? { localCover } : {}),
+        };
+      });
+      downloads = merged;
+      setLocalCoverRegistry(coverEntries);
+      try { localStorage.setItem('offline-songs', JSON.stringify(merged)); } catch {}
+      // Hydrate data-URL covers for tracks with local cover art (works reliably under strict CSP)
+      const toHydrate = metas.filter(m => m.hasLocalCover).slice(0, 60);
+      if (toHydrate.length) {
+        void (async () => {
+          for (const m of toHydrate) {
+            try {
+              const dataUrl = await invoke<string | null>('get_offline_cover_data_url', { id: m.id });
+              if (dataUrl) registerLocalCover(m.id, dataUrl);
+            } catch {}
+          }
+        })();
+      }
+      if (allowBackfill && !offlineAssetsBackfilled && !isOffline && !isWeakNetwork && metas.some(m => !m.hasLocalCover || !m.hasLrc)) {
+        offlineAssetsBackfilled = true;
+        void invoke<number>('backfill_offline_assets')
+          .then(count => { if (count > 0) void syncOfflineSongs(false); })
+          .catch(() => {});
+      }
+    } catch {}
+  }
+  function isTrackPlayableOffline(id?: string | null): boolean {
+    if (!id) return true; // Local file without 11-char YT id
+    if (!/^[\w-]{11}$/.test(id)) return true;
+    return downloadedIds.has(id);
+  }
+  function findNextOfflineQueueIndex(startIndex: number, direction: 1 | -1): number | null {
+    const len = playback.queue.length;
+    if (len === 0) return null;
+    for (let step = 1; step <= len; step++) {
+      const raw = startIndex + direction * step;
+      if (!playback.repeatAll && (raw < 0 || raw >= len)) break;
+      const idx = ((raw % len) + len) % len;
+      if (idx === startIndex && step < len) continue;
+      const qId = playback.queueIds?.[idx] ?? playback.queueSongs?.[idx]?.id ?? null;
+      if (isTrackPlayableOffline(qId)) return idx;
+    }
+    return null;
   }
   async function chooseIcon(reset:boolean) {
     if (!desktop) return;
@@ -491,6 +740,8 @@
   }
   let backView = $state<Exclude<View, 'now'>>('home');
   let libraryTab = $state<'playlists' | 'favorites' | 'history' | 'recap' | 'offline' | 'local' | 'stats'>('playlists');
+  let libraryLocalId = $state('');
+  let librarySelection = $state<Song | null>(null);
   let sideQueue = $state(false);
   let sideLyrics = $state(false);
   let sideComments = $state(false);
@@ -781,7 +1032,7 @@
       if (p.key !== enrichmentKey) return;
       enrichedMap = {
         ...enrichedMap,
-        [p.key]: { lines: p.lines, note: p.note || '', error: '' },
+        [p.key]: { lines: sanitizeJapaneseRomanization(p.lines), note: p.note || '', error: '' },
       };
     }).then(fn => { unlistenEnrich = fn; });
     const onLyricsRefresh = () => {
@@ -816,7 +1067,13 @@
     } catch {}
   }
   const repeatLabel = $derived(playback.repeatOne ? '单曲循环' : playback.repeatAll ? '列表循环' : '关闭循环');
-  function openLibrary(tab: typeof libraryTab) { if (tab === 'stats') listeningStats.flush(); libraryTab = tab; view = 'music-library'; }
+  function openLibrary(tab: typeof libraryTab) {
+    if (tab === 'stats') listeningStats.flush();
+    libraryTab = tab;
+    libraryLocalId = '';
+    librarySelection = null;
+    view = 'music-library';
+  }
   function openSearch() {
     view = 'search';
     void loadSearchMoods();
@@ -827,8 +1084,15 @@
     view = 'now';
   }
   function closeNow() {
-    if (theater) void setTheater(false);
-    else view = backView;
+    if (theater) {
+      void setTheater(false);
+      return;
+    }
+    if (canGoBack && navHistory[navCursor - 1]?.view !== 'now') {
+      goBack();
+      return;
+    }
+    view = backView;
   }
   async function setTheater(enabled:boolean) {
     if (theaterTransition) return;
@@ -889,32 +1153,114 @@
     else if (view==='now' && event.target.matches('.album,.library')) closeNow();
   }
   function keyboard(event: KeyboardEvent) {
+    const isTextInput = isTextInputTarget(event.target);
+
     if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey) {
-      if (event.key === 'ArrowLeft') { event.preventDefault(); goBack(); return; }
-      if (event.key === 'ArrowRight') { event.preventDefault(); goForward(); return; }
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        if (event.defaultPrevented || event.isComposing || isTextInput || hasAnyOverlay()) return;
+        event.preventDefault();
+        if (event.key === 'ArrowLeft') goBack();
+        else goForward();
+        return;
+      }
     }
     if (event.key === 'F11') {
+      if (event.defaultPrevented || event.isComposing) return;
       event.preventDefault();
       if (immersiveOpen) {
         immersiveOpen = false;
+        immersiveStartKaraoke = false;
       }
       void setTheater(!theater);
       return;
     }
-    if (settingsOpen || effectsModalOpen || lyricsManagerOpen || event.defaultPrevented || event.isComposing) return;
-    if (event.key === 'Escape') {
-      if (topMenu) { topMenu = ''; return; }
-      if (fontPopupOpen) { fontPopupOpen = false; return; }
-      if (immersiveOpen) { immersiveOpen = false; return; }
-      if (theater) void setTheater(false);
-      else if (searchFocused) { searchFocused = false; searchInput?.blur(); }
-      else if (view === 'now') closeNow();
-      else { sideQueue = false; sideLyrics = false; sideComments = false; }
+    if (event.defaultPrevented || event.isComposing) return;
+
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+      if (
+        settingsOpen ||
+        effectsModalOpen ||
+        lyricsManagerOpen ||
+        timingEditorOpen ||
+        lyricPosterOpen ||
+        playlistToolsOpen ||
+        listenTogetherOpen
+      ) return;
+      event.preventDefault();
+      quickSearchOpen = !quickSearchOpen;
+      if (quickSearchOpen) {
+        quickSearchQuery = '';
+        quickSearchResults = [];
+        void tick().then(() => quickSearchInput?.focus());
+      }
       return;
     }
-    const isTextInput =
-      event.target instanceof HTMLElement &&
-      !!event.target.closest('textarea, select, [contenteditable], input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"])');
+
+    if (event.key === 'Escape') {
+      // Layer 1: topmost context menu & transient popups
+      if (contextRequest) { event.preventDefault(); contextRequest = null; return; }
+      if (topMenu) { event.preventDefault(); topMenu = ''; return; }
+      if (fontPopupOpen) { event.preventDefault(); fontPopupOpen = false; return; }
+      if (homeComponent?.dismissTransientMenu?.()) { event.preventDefault(); return; }
+
+      // Layer 2: modals & dialogs (sub-modals like CachedLyricsModal & LyricTimingEditor intercept in capture phase)
+      if (quickSearchOpen) { event.preventDefault(); quickSearchOpen = false; return; }
+      if (timingEditorOpen) { event.preventDefault(); timingEditorOpen = false; return; }
+      if (lyricPosterOpen) { event.preventDefault(); lyricPosterOpen = false; return; }
+      if (lyricsManagerOpen) { event.preventDefault(); lyricsManagerOpen = false; contextLyricsSong = null; return; }
+      if (effectsModalOpen) { event.preventDefault(); effectsModalOpen = false; return; }
+      if (playlistToolsOpen) { event.preventDefault(); playlistToolsOpen = false; return; }
+      if (listenTogetherOpen) { event.preventDefault(); listenTogetherOpen = false; return; }
+      if (settingsOpen) return; // Handled by native <dialog> oncancel (respecting search clear & shortcut recording)
+
+      // Layer 3: Immersive / Karaoke / Theater overlays
+      if (immersiveOpen) return; // Handled by KaraokeStudio (summary) -> ImmersiveView (pitchStudio -> close)
+      if (theater) { event.preventDefault(); void setTheater(false); return; }
+
+      // Layer 4: Active text inputs (dismiss top search suggestions; don't swallow Escape for other text inputs)
+      if (searchFocused || event.target === searchInput) {
+        event.preventDefault();
+        searchFocused = false;
+        searchInput?.blur();
+        return;
+      }
+      if (isTextInput) return;
+
+      // Layer 5: Side panels -> Now Playing -> Detail / Search state
+      if (sideQueue || sideLyrics || sideComments) {
+        event.preventDefault();
+        sideQueue = false;
+        sideLyrics = false;
+        sideComments = false;
+        return;
+      }
+      if (view === 'now') { event.preventDefault(); closeNow(); return; }
+      if (view === 'artist') { event.preventDefault(); goBackFromArtist(); return; }
+      if (view === 'home') {
+        const snap = homeComponent?.getNavSnapshot?.();
+        if (snap && (snap.detailId || snap.mixesViewOpen || snap.releasesViewOpen || snap.expanded || snap.activeMood !== 'all')) {
+          event.preventDefault();
+          if (snap.detailId) goBackFromHomeDetail();
+          else if (canGoBack) goBack();
+          else homeComponent?.showFeed();
+          return;
+        }
+      }
+      if (view === 'music-library' && (libraryLocalId || librarySelection)) {
+        event.preventDefault();
+        goBackFromLibraryDetail();
+        return;
+      }
+      if (view === 'search' && submitted) {
+        event.preventDefault();
+        if (canGoBack) goBack();
+        else clearSearchState();
+        return;
+      }
+      return;
+    }
+
+    if (hasBlockingModal() || contextRequest) return;
     const noMod = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
 
     if (!isTextInput && noMod && !busy) {
@@ -936,22 +1282,6 @@
         }
         return;
       }
-    }
-
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k') {
-      event.preventDefault();
-      quickSearchOpen = !quickSearchOpen;
-      if (quickSearchOpen) {
-        quickSearchQuery = '';
-        quickSearchResults = [];
-        void tick().then(() => quickSearchInput?.focus());
-      }
-      return;
-    }
-    if (event.key === 'Escape' && quickSearchOpen) {
-      event.preventDefault();
-      quickSearchOpen = false;
-      return;
     }
 
     const shortcut = matchShortcut(event);
@@ -1076,7 +1406,7 @@
       }
     }
     lastPlaybackCheck = now;
-    if (next.playing) { lastPlayed = song?.id ?? null; autoAttempted = ''; }
+    if (next.playing) { lastPlayed = song?.id ?? null; autoAttempted = ''; lastOfflineAutoSkipKey = ''; }
     if (!sameTrack) {
       onlineLyrics = [];
       onlineLyricsOwner = '';
@@ -1101,7 +1431,20 @@
       };
     }
     playback = next;
-    if(song&&next.playing)void saveFrequentlyPlayed();
+    if(song&&next.playing&&!isOffline)void saveFrequentlyPlayed();
+    if (isOffline && !next.playing && (next.ended || next.error) && next.index !== null && next.queue.length > 0) {
+      const skipKey = `${next.index}:${next.currentSong?.id ?? ''}:${next.ended ? 'end' : 'err'}`;
+      if (skipKey !== lastOfflineAutoSkipKey) {
+        lastOfflineAutoSkipKey = skipKey;
+        const targetIdx = findNextOfflineQueueIndex(next.index, 1);
+        if (targetIdx !== null && targetIdx !== next.index) {
+          void control({ type: 'play', value: targetIdx });
+        } else if (next.error) {
+          dismissedPlaybackError = next.error;
+          showToast('当前队列中没有已离线的歌曲');
+        }
+      }
+    }
   }
   let selected = $state<Song | null>(null);
   let pending = $state('');
@@ -1579,13 +1922,13 @@
   const previewId = $derived(previewSong?.id);
 
   $effect(() => {
-    if (!isTauri() || !previewId || !currentlyPlaying) return;
+    if (!isTauri() || !previewId || !currentlyPlaying || isOffline || isWeakNetwork) return;
     const song = untrack(() => previewSong);
     const providers = onlineLyricProviders;
     if (!song) return;
     const timer = setTimeout(() => {
-      prefetchLyrics(song, providers);
-      void invoke('prefetch_online_song', {id: song.id}).catch(() => {});
+      prefetchLyrics(song, providers, isOffline || isWeakNetwork);
+      if (!isOffline && !isWeakNetwork) void invoke('prefetch_online_song', {id: song.id}).catch(() => {});
     }, 50);
     return () => clearTimeout(timer);
   });
@@ -2089,7 +2432,7 @@
     rawBaseLyricVersion
       ? {
           ...rawBaseLyricVersion,
-          lines: cleanLyricLines(rawBaseLyricVersion.lines, playback.currentSong?.title, playback.currentSong?.artist),
+          lines: cleanLyricLines(rawBaseLyricVersion.lines, playback.currentSong?.title, playback.currentSong ? trackArtist(playback.currentSong.detail) : undefined, rawBaseLyricVersion.synced),
         }
       : undefined
   );
@@ -2133,7 +2476,9 @@
     try {
       const saved = JSON.parse(localStorage.getItem('manual-lyric:' + id) ?? 'null');
       if (saved?.id && Array.isArray(saved.lines)) {
-        manualLyric = saved;
+        manualLyric = hasDirtyJapanesePinyin(saved.lines)
+          ? { ...saved, lines: sanitizeJapaneseRomanization(saved.lines) }
+          : saved;
         manualLyricOwner = id;
       }
     } catch {}
@@ -2190,7 +2535,9 @@
   $effect(() => {
     const key = enrichmentKey;
     const base = untrack(() => baseLyricVersion);
-    if (!key || !base || !base.lines.length || !isTauri() || untrack(() => enrichedMap[key])) return;
+    const cachedEnriched = untrack(() => enrichedMap[key]);
+    const cachedDirty = Boolean(cachedEnriched?.lines?.length && hasDirtyJapanesePinyin(cachedEnriched.lines));
+    if (!key || !base || !base.lines.length || !isTauri() || (cachedEnriched && !cachedDirty)) return;
     // Avoid buying translations for provisional sources during progressive selection.
     const provisional = lyricsLoading && lyricSelection === 'auto' && base.id !== 'local' && !base.id.startsWith('legacy:');
     const song = untrack(() => playback.currentSong ?? selected);
@@ -2200,7 +2547,9 @@
     const wantR = lyricSettings.romanization;
     const videoId = currentSongId;
     const timer = setTimeout(() => {
-      if (key !== enrichmentKey || enriching.has(key) || enrichedMap[key]) return;
+      const curEnriched = enrichedMap[key];
+      const curDirty = Boolean(curEnriched?.lines?.length && hasDirtyJapanesePinyin(curEnriched.lines));
+      if (key !== enrichmentKey || enriching.has(key) || (curEnriched && !curDirty)) return;
       enriching.add(key);
       void invoke<{ lines: LyricLine[]; sources: string[]; note: string; error: string }>('enrich_lyrics', {
       videoId,
@@ -2214,7 +2563,7 @@
     })
       .then(res => {
         if (key === enrichmentKey && res?.lines) {
-          enrichedMap = { ...Object.fromEntries(Object.entries(enrichedMap).slice(-15)), [key]: { lines: res.lines, note: res.note, error: res.error } };
+          enrichedMap = { ...Object.fromEntries(Object.entries(enrichedMap).slice(-15)), [key]: { lines: sanitizeJapaneseRomanization(res.lines), note: res.note, error: res.error } };
         }
       })
       .catch(() => {})
@@ -2469,21 +2818,22 @@
       onlineLyrics = cached.rows;
       onlineLyricsOwner = id;
     }
-    const force = refreshNonce !== lastHandledRefreshNonce;
-    if (!id || !providers.length || (!force && freshLyrics(cached, providers))) {
+    const offline = isOffline;
+    const force = !offline && refreshNonce !== lastHandledRefreshNonce;
+    if (!id || !providers.length || (!force && freshLyrics(cached, providers)) || (offline && cached?.rows?.length)) {
       lyricsLoading = false;
       return;
     }
     if (!song) return;
     lastHandledRefreshNonce = refreshNonce;
     let active = true;
-    lyricsLoading = true;
+    lyricsLoading = !offline;
     const progress = (rows: LyricVersion[]) => untrack(() => {
       if (!active || currentSongId !== id) return;
       onlineLyrics = mergeLyrics(rows, onlineLyricsOwner === id ? onlineLyrics : []);
       onlineLyricsOwner = id;
     });
-    void fetchLyrics(song, untrack(() => duration || null), providers, force, progress).then(rows => {
+    void fetchLyrics(song, untrack(() => duration || null), providers, force, progress, offline).then(rows => {
       if (active && currentSongId === id && rows.length) {
         onlineLyrics = rows;
         onlineLyricsOwner = id;
@@ -2493,6 +2843,7 @@
   });
 
   $effect(() => {
+    if (isOffline) return;
     if (!(lyricsVisible || overlayEnabled) || !currentSongId || lyricsLoading || lyricVersions.length || !onlineLyricProviders.length) return;
     if (autoRecoveredLyricsFor === currentSongId) return;
     autoRecoveredLyricsFor = currentSongId;
@@ -2551,8 +2902,18 @@
     try{localStorage.setItem('smart-downloads',value?'1':'0')}catch{}
     if(value){attempted.clear();void saveFrequentlyPlayed()}
   }
+  async function cancelOfflineDownload() {
+    cancelBatch = true;
+    if (isTauri()) {
+      try { await invoke<boolean>('cancel_offline_batch'); } catch {}
+    }
+  }
   async function downloadCollection(items: Song[]) {
     if (downloadBusy) return;
+    if (isOffline) {
+      showToast('当前处于离线模式，无法下载新歌曲');
+      return;
+    }
     const known = new Set(downloads.map(song => song.id));
     const unique = new Map(items.filter(song => /^[\w-]{11}$/.test(song.id) && !known.has(song.id)).map(song => [song.id,song]));
     if (!unique.size) { downloadMessage = '这些歌曲已下载。'; return; }
@@ -2560,6 +2921,41 @@
     downloading = true;
     cancelBatch = false;
     const total = unique.size;
+    if (isTauri()) {
+      const tracks = [...unique.values()].map(song => {
+        const lrcText = (song.id === currentSongId && lyricVersion?.synced && lyricVersion.lines.length)
+          ? lyricVersion.lines.map(l => {
+              const m = Math.floor(l.time / 60);
+              const s = (l.time % 60).toFixed(2).padStart(5, '0');
+              return `[${String(m).padStart(2, '0')}:${s}]${l.text}`;
+            }).join('\n')
+          : undefined;
+        return {
+          id: song.id,
+          title: song.title,
+          artist: song.detail ?? '',
+          album: song.album ?? '',
+          artwork: song.cover ?? '',
+          lrc: lrcText,
+        };
+      });
+      offlineBatch = { done: 0, total, skipped: 0, failed: 0, currentId: '', currentTitle: '', active: true, cancelled: false };
+      downloadMessage = `正在离线下载 0 / ${total}`;
+      try {
+        const result = await invoke<OfflineBatchProgress>('download_tracks_offline', { tracks });
+        offlineBatch = result;
+        await syncOfflineSongs(false);
+        const saved = Math.max(0, result.done - result.failed);
+        downloadMessage = `${result.cancelled ? '下载已停止' : '下载结束'} · 已保存 ${saved} 首${result.failed ? ' · 失败 ' + result.failed + ' 首' : ''}`;
+      } catch (reason) {
+        downloadMessage = String(reason);
+      } finally {
+        downloading = false;
+        downloadBusy = false;
+        offlineBatch = null;
+      }
+      return;
+    }
     let processed = 0, saved = 0, failed = 0;
     try {
       for (const song of unique.values()) {
@@ -2791,13 +3187,12 @@
     }
   }
 
-  async function search() {
-    const term = query.trim();
-    if (!term) return;
-    const ticket = ++searchRevision;
-    searchFocused = false;
-    view = 'search';
-    submitted = term;
+  function clearSearchState() {
+    searchRevision++;
+    searching = false;
+    searchLoadingMore = false;
+    submitted = '';
+    query = '';
     searchTab = 'all';
     searchError = '';
     searchTopResult = null;
@@ -2806,7 +3201,26 @@
     searchContinuations = {};
     results = [];
     searchCategories = { song: [], video: [], album: [], artist: [], playlist: [], podcast: [] };
-    saveSearchHistory([term, ...searchHistory.filter(x => x.toLowerCase() !== term.toLowerCase())]);
+  }
+
+  async function search(overrideTerm?: string, targetTab: SearchTab = 'all', fromNavRestore = false) {
+    const term = (overrideTerm ?? query).trim();
+    if (!term) return;
+    const ticket = ++searchRevision;
+    searchFocused = false;
+    if (!fromNavRestore) view = 'search';
+    submitted = term;
+    searchTab = targetTab;
+    searchError = '';
+    searchTopResult = null;
+    searchDidYouMean = '';
+    searchLoadedTabs = {};
+    searchContinuations = {};
+    results = [];
+    searchCategories = { song: [], video: [], album: [], artist: [], playlist: [], podcast: [] };
+    if (!fromNavRestore) {
+      saveSearchHistory([term, ...searchHistory.filter(x => x.toLowerCase() !== term.toLowerCase())]);
+    }
     if (searchScope !== 'online') {
       searching = false;
       return;
@@ -2832,6 +3246,9 @@
         podcast: res.podcasts ?? [],
       };
       enrichSearchSongTitles(ticket, songs, 'song');
+      if (targetTab !== 'all') {
+        void selectSearchTab(targetTab);
+      }
     } catch (reason) {
       if (ticket === searchRevision) searchError = String(reason);
     } finally {
@@ -2866,6 +3283,10 @@
     if (remoteStatus?.connectedHost && isTauri()) {
       void commandRemote('play-track', song.id);
       showToast(`已在「${remoteStatus.connectedHost.name}」点播 ${song.title}`);
+      return Promise.resolve();
+    }
+    if (isOffline && /^[\w-]{11}$/.test(song.id) && !downloadedIds.has(song.id)) {
+      showToast('当前处于离线模式，该歌曲尚未下载');
       return Promise.resolve();
     }
     downloadMessage = '';
@@ -2911,8 +3332,23 @@
     const query=matchMedia('(prefers-color-scheme: light)');
     const scheme=(event:MediaQueryListEvent)=>systemLight=event.matches;
     query.addEventListener('change',scheme);
+    const onNetOnline = () => {
+      isOnline = true;
+      if (!manualOfflineMode) showToast('网络已恢复连接');
+    };
+    const onNetOffline = () => {
+      isOnline = false;
+      showToast('网络已断开，已切换至离线模式');
+    };
+    const onConnChange = () => {
+      browserWeak = readBrowserWeakNetwork();
+    };
+    const conn = getBrowserConnection();
+    conn?.addEventListener?.('change', onConnChange);
+    window.addEventListener('online', onNetOnline);
+    window.addEventListener('offline', onNetOffline);
     void restoreFonts().then(files=>localFonts=files).catch(()=>{});
-    if (!isTauri()) return ()=>query.removeEventListener('change',scheme);
+    if (!isTauri()) return ()=>{query.removeEventListener('change',scheme);conn?.removeEventListener?.('change', onConnChange);window.removeEventListener('online', onNetOnline);window.removeEventListener('offline', onNetOffline);};
     void (async ()=>{
       await Promise.all([updateDesktop(),restoreEqualizer().catch(reason=>{error=String(reason)})]);
       if (desktop?.preferences.playOnStart) {
@@ -2987,6 +3423,22 @@
       const stored=JSON.parse(localStorage.getItem('offline-songs')??'[]');
       if(Array.isArray(stored))downloads=stored;
     }catch{}
+    void syncOfflineSongs(true);
+    void invoke<'good' | 'poor' | 'offline'>('network_quality')
+      .then(q => {
+        if (q === 'good' || q === 'poor' || q === 'offline') backendQuality = q;
+      })
+      .catch(() => {});
+    void invoke<OfflineBatchProgress>('offline_batch_status')
+      .then(st => {
+        if (st?.active) {
+          offlineBatch = st;
+          downloading = true;
+          downloadBusy = true;
+          downloadMessage = `正在离线下载 ${st.done} / ${st.total}`;
+        }
+      })
+      .catch(() => {});
     void saveFrequentlyPlayed();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const scheduleRefresh = () => {
@@ -3028,6 +3480,23 @@
       }),
       listen<{id:string;key:string}>('desktop-lyric-selected', ({payload}) => {
         if (payload.id === currentSongId) setLyricPreferences(payload.key || 'auto', lyricOffset);
+      }),
+      listen<'good' | 'poor' | 'offline'>('network-quality-changed', ({ payload }) => {
+        if (payload === 'good' || payload === 'poor' || payload === 'offline') {
+          backendQuality = payload;
+        }
+      }),
+      listen<OfflineBatchProgress>('offline-batch-progress', ({ payload }) => {
+        if (!payload) return;
+        offlineBatch = payload.active ? payload : null;
+        downloading = payload.active;
+        downloadBusy = payload.active;
+        if (payload.active) {
+          downloadMessage = `正在离线下载 ${payload.done} / ${payload.total}${payload.currentTitle ? ' · ' + payload.currentTitle : ''}`;
+        }
+        if (payload.done > 0) {
+          void syncOfflineSongs(false);
+        }
       })
     ] : [];
     if (isTauri()) void invoke('publish_favorites', {songs:favorites}).catch(() => {});
@@ -3098,6 +3567,9 @@
       unlistenPower?.();
       unlistenLtSync?.();
       query.removeEventListener('change',scheme);
+      conn?.removeEventListener?.('change', onConnChange);
+      window.removeEventListener('online', onNetOnline);
+      window.removeEventListener('offline', onNetOffline);
     };
   });
 
@@ -3214,7 +3686,17 @@
         return commandRemote(mapped.action, mapped.id, mapped.value);
       }
     }
-    if (command.type === 'next' && !playback.hasNext && nextRadio) return playOnline(nextRadio);
+    if (isOffline && (command.type === 'next' || command.type === 'previous')) {
+      const curIdx = playback.index ?? 0;
+      const dir = command.type === 'next' ? 1 : -1;
+      const targetIdx = findNextOfflineQueueIndex(curIdx, dir);
+      if (targetIdx === null) {
+        showToast('当前队列中没有已离线的歌曲');
+        return Promise.resolve(null);
+      }
+      return run(() => invoke<Snapshot>('control_playback', { command: { type: 'play', value: targetIdx } }), true);
+    }
+    if (command.type === 'next' && !playback.hasNext && nextRadio && !isOffline) return playOnline(nextRadio);
     if (!busy && pending && ['next', 'previous', 'play', 'pause'].includes(command.type)) {
       selectionRevision++;
       pending = '';
@@ -3419,6 +3901,31 @@
         {/if}
       </form>
       <div class="top-actions">
+        {#if isOffline}
+          <div class="offline-status-pill" role="status" aria-live="polite">
+            <WifiOff size={14} />
+            <span>{t(manualOfflineMode ? '离线模式' : '网络已断开')}</span>
+            <button type="button" class="offline-pill-btn" onclick={() => openLibrary('offline')}>
+              {t('已下载曲库')}
+            </button>
+            {#if manualOfflineMode}
+              <button type="button" class="offline-pill-btn ghost" onclick={() => void setOfflineMode(false)}>
+                {t('退出离线')}
+              </button>
+            {/if}
+          </div>
+        {:else if isWeakNetwork}
+          <div class="weak-network-pill" role="status" aria-live="polite" title={t('当前网络较弱，已自动降低码率并暂停后台预加载以优先保障播放')}>
+            <Wifi size={14} />
+            <span>{t('弱网 · 已自动省流')}</span>
+            <button type="button" class="offline-pill-btn" onclick={() => void setOfflineMode(true)}>
+              {t('切离线模式')}
+            </button>
+            <button type="button" class="offline-pill-btn ghost" onclick={() => openLibrary('offline')}>
+              {t('已下载曲库')}
+            </button>
+          </div>
+        {/if}
         <button class="account-button profile-pill" onclick={openAccount} title={t('YouTube Music 账号与同步')}>
           {#if accountProfile.avatar}
             <span class="profile-mini-art"><img src={accountProfile.avatar} alt="" referrerpolicy="no-referrer" /></span>
@@ -3432,6 +3939,18 @@
         <span class="top-divider" aria-hidden="true"></span>
 
         <div class="top-utility-wrap">
+          <button
+            class="icon util-btn"
+            class:has-dot={isOffline}
+            aria-pressed={manualOfflineMode}
+            title={t(manualOfflineMode ? '退出手动离线模式' : isOffline ? '当前网络已断开（点击切换手动离线模式）' : '切换离线模式')}
+            aria-label={t('离线模式')}
+            onclick={() => void setOfflineMode(!manualOfflineMode)}
+          >
+            {#if isOffline}<WifiOff size={17} />{:else}<Wifi size={17} />{/if}
+            {#if isOffline}<i class="util-dot active" aria-hidden="true"></i>{/if}
+          </button>
+
           <button class="icon util-btn" title={t('复制歌曲分享链接')} aria-label="复制歌曲分享链接" onclick={() => void copyShareLink()}>
             <Link2 size={17} />
           </button>
@@ -3440,8 +3959,8 @@
             class="icon util-btn"
             class:has-dot={ltState.role !== 'none'}
             aria-pressed={listenTogetherOpen}
-            title={ltState.role === 'host' ? '共同收听（主持中）' : ltState.role === 'guest' ? '共同收听（已加入房间）' : '共同收听（与好友实时同步听歌）'}
-            aria-label="共同收听"
+            title={t(ltState.role === 'host' ? '共同收听（主持中）' : ltState.role === 'guest' ? '共同收听（已加入房间）' : '共同收听（与好友实时同步听歌）')}
+            aria-label={t('共同收听')}
             onclick={() => { topMenu = ''; listenTogetherOpen = true; void ltRefresh(); }}
           >
             <Users size={17} />
@@ -3508,7 +4027,7 @@
             <button
               class="icon util-btn"
               aria-pressed={topMenu === 'discord'}
-              title={discordEnabled ? 'Discord 状态显示：已启用' : 'Discord 状态显示：未启用'}
+              title={t(discordEnabled ? 'Discord 状态显示：已启用' : 'Discord 状态显示：未启用')}
               aria-label="Discord Rich Presence"
               onclick={() => (topMenu = topMenu === 'discord' ? '' : 'discord')}
             >
@@ -3534,8 +4053,8 @@
           <button
             class="icon util-btn"
             class:has-dot={syncConnected}
-            title={syncConnected ? 'Last.fm / ListenBrainz 听歌记录已连接' : '连接 Last.fm / ListenBrainz 听歌同步'}
-            aria-label="听歌记录同步"
+            title={t(syncConnected ? 'Last.fm / ListenBrainz 听歌记录已连接' : '连接 Last.fm / ListenBrainz 听歌同步')}
+            aria-label={t('听歌记录同步')}
             onclick={() => { openSettings(); settingsSection = 'history'; }}
           >
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
@@ -3548,8 +4067,8 @@
             class="icon util-btn"
             class:has-dot={overlayEnabled}
             aria-pressed={overlayEnabled}
-            title={overlayEnabled ? '关闭桌面悬浮歌词 (Ctrl+Alt+L) · 右键解锁调节样式' : '开启桌面悬浮歌词 (Ctrl+Alt+L) · 右键解锁调节样式'}
-            aria-label="桌面悬浮歌词"
+            title={t(overlayEnabled ? '关闭桌面悬浮歌词 (Ctrl+Alt+L) · 右键解锁调节样式' : '开启桌面悬浮歌词 (Ctrl+Alt+L) · 右键解锁调节样式')}
+            aria-label={t('桌面悬浮歌词')}
             onclick={() => void toggleDesktopLyrics()}
             oncontextmenu={e => { e.preventDefault(); void toggleDesktopLyricsEdit(); }}
           >
@@ -3561,8 +4080,8 @@
             class="icon util-btn"
             class:has-dot={nowWidgetEnabled}
             aria-pressed={nowWidgetEnabled}
-            title={nowWidgetEnabled ? '关闭悬浮当前页面 (Ctrl+Alt+W) · 右键或 Ctrl+Alt+Shift+W 开启设置' : '点击即启动悬浮当前页面 (Ctrl+Alt+W) · 右键或 Ctrl+Alt+Shift+W 开启设置'}
-            aria-label="悬浮当前页面"
+            title={t(nowWidgetEnabled ? '关闭悬浮当前页面 (Ctrl+Alt+W) · 右键或 Ctrl+Alt+Shift+W 开启设置' : '点击即启动悬浮当前页面 (Ctrl+Alt+W) · 右键或 Ctrl+Alt+Shift+W 开启设置')}
+            aria-label={t('悬浮当前页面')}
             onclick={() => void toggleNowWidget()}
             oncontextmenu={e => { e.preventDefault(); void toggleNowWidgetEdit(); }}
           >
@@ -3584,8 +4103,8 @@
           <button
             class="icon util-btn"
             aria-pressed={miniMode}
-            title={miniMode ? '退出迷你置顶播放器' : '迷你置顶播放器 (PiP)'}
-            aria-label="迷你置顶播放器"
+            title={t(miniMode ? '退出迷你置顶播放器' : '迷你置顶播放器 (PiP)')}
+            aria-label={t('迷你置顶播放器')}
             onclick={() => void toggleMiniMode()}
           >
             <PictureInPicture2 size={17} />
@@ -3605,7 +4124,7 @@
     >
       <section class="library" aria-label="音乐浏览">
         {#if accountOpened}<div class="home-pane" hidden={view !== 'account'}>{#await import('./Account.svelte') then { default: Account }}<Account {accountProfile} translate={t} onprofile={p => (accountProfile = p)} onlibrary={(rows,embedded) => { goHome(); homeComponent?.libraryChanged(rows,embedded); loadSidebarPlaylists(); }} onplay={playOnline} onqueue={queueSongs}/>{/await}</div>{/if}
-        <div class="home-pane" hidden={view !== 'home'}><Home bind:this={homeComponent} {accountProfile} {blocked} {history} {favorites} {busy} {downloading} current={currentSongId} jump={appearance.jumpToPlaying} translate={t} onplay={playOnline} onqueue={queueSongs} ondownload={downloadCollection} onfavorite={toggleFavorite} onhistory={() => openLibrary('history')} onopenartist={openArtistPage} onnavchange={recordNav}/></div>
+        <div class="home-pane" hidden={view !== 'home'}><Home bind:this={homeComponent} {accountProfile} {blocked} {history} {favorites} {downloads} {busy} {downloading} {isOffline} {isWeakNetwork} {downloadedIds} batchProgress={offlineBatch} onCancelDownload={cancelOfflineDownload} onOpenOfflineLibrary={() => openLibrary('offline')} current={currentSongId} jump={appearance.jumpToPlaying} translate={t} onplay={playOnline} onqueue={queueSongs} ondownload={downloadCollection} onfavorite={toggleFavorite} onhistory={() => openLibrary('history')} onopenartist={openArtistPage} onnavchange={recordNav} onback={goBackFromHomeDetail}/></div>
         {#if view === 'explore'}
           {#await import('./ExploreView.svelte') then { default: ExploreView }}
           <ExploreView
@@ -3626,8 +4145,8 @@
           {/await}
         {:else if view === 'music-library'}
           {#await import('./MusicLibrary.svelte') then { default: MusicLibrary }}
-          <MusicLibrary {history} {favorites} {downloads} {busy} {downloading} {smart} currentSong={playback.currentSong} jump={appearance.jumpToPlaying} bind:tab={libraryTab} translate={t}
-            onsmart={setSmart} onplay={playOnline} onlocal={playLocal} onaccount={openAccount} onqueue={queueSongs} ondownload={downloadCollection} onfavorite={toggleFavorite} onopenartist={openArtistPage}/>
+          <MusicLibrary {history} {favorites} {downloads} {busy} {downloading} {smart} {isOffline} {isWeakNetwork} {downloadedIds} batchProgress={offlineBatch} onCancelDownload={cancelOfflineDownload} currentSong={playback.currentSong} jump={appearance.jumpToPlaying} bind:tab={libraryTab} bind:localId={libraryLocalId} bind:selection={librarySelection} translate={t}
+            onsmart={setSmart} onplay={playOnline} onlocal={playLocal} onaccount={openAccount} onqueue={queueSongs} ondownload={downloadCollection} onfavorite={toggleFavorite} onopenartist={openArtistPage} onback={goBackFromLibraryDetail}/>
           {/await}
         {:else if view === 'artist' && activeArtist}
           {#await import('./ArtistView.svelte') then { default: ArtistView }}
@@ -3690,7 +4209,7 @@
               {/if}
               {#key shownSong?.id ?? current}
                 <div class="track-enter-meta">
-                  <h2>{shownSong?.title ?? (current || '未在播放')}</h2>
+                  <h2>{shownSong?.title ?? (current || t('未在播放'))}</h2>
                   {#if shownSong?.detail}
                     <p>
                       <button
@@ -3742,25 +4261,25 @@
                   <i class="quality-dot" class:hq={(audioQuality?.bitrate ?? 0) >= 128000}></i>
                   <strong>
                     {#if audioQuality}
-                      {audioQuality.codec} · {audioQuality.bitrate ? `${Math.round(audioQuality.bitrate / 1000)} kbps` : '未知码率'}{audioQuality.sampleRate ? ` · ${(audioQuality.sampleRate / 1000).toFixed(1)} kHz` : ''}
+                      {audioQuality.codec} · {audioQuality.bitrate ? `${Math.round(audioQuality.bitrate / 1000)} kbps` : t('未知码率')}{audioQuality.sampleRate ? ` · ${(audioQuality.sampleRate / 1000).toFixed(1)} kHz` : ''}
                     {:else}
-                      {audioTransport || '音频参数识别中'}
+                      {t(audioTransport || '音频参数识别中')}
                     {/if}
                   </strong>
                   <Info size={14} />
                 </button>
                 {#if qualityDetailsOpen}
-                  <div class="quality-card" role="region" aria-label="音轨详细参数">
+                  <div class="quality-card" role="region" aria-label={t('音轨详细参数')}>
                     <dl class="quality-dl">
                       {#if audioQuality}
                         <div><dt>{t('编码格式')}</dt><dd>{audioQuality.codec}</dd></div>
                         <div><dt>{t('容器封装')}</dt><dd>{audioQuality.container}</dd></div>
-                        <div><dt>{audioQuality.averageBitrate ? '平均码率' : '标称码率'}</dt><dd>{audioQuality.bitrate ? `${Math.round(audioQuality.bitrate / 1000)} kbps` : '未知'}</dd></div>
-                        <div><dt>{t('采样率')}</dt><dd>{audioQuality.sampleRate ? `${audioQuality.sampleRate} Hz` : '未知'}</dd></div>
-                        <div><dt>{t('声道 / 档位')}</dt><dd>{audioQuality.channels ? `${audioQuality.channels} 声道` : '立体声'} · {audioQuality.quality}</dd></div>
+                        <div><dt>{t(audioQuality.averageBitrate ? '平均码率' : '标称码率')}</dt><dd>{audioQuality.bitrate ? `${Math.round(audioQuality.bitrate / 1000)} kbps` : t('未知')}</dd></div>
+                        <div><dt>{t('采样率')}</dt><dd>{audioQuality.sampleRate ? `${audioQuality.sampleRate} Hz` : t('未知')}</dd></div>
+                        <div><dt>{t('声道 / 档位')}</dt><dd>{audioQuality.channels ? t(`${audioQuality.channels} 声道`) : t('立体声')} · {audioQuality.quality}</dd></div>
                         <div><dt>{t('流标识 (itag)')}</dt><dd>{audioQuality.itag || '—'}</dd></div>
                       {/if}
-                      <div><dt>{t('传输引擎')}</dt><dd>{audioTransport || '默认引擎'}</dd></div>
+                      <div><dt>{t('传输引擎')}</dt><dd>{t(audioTransport || '默认引擎')}</dd></div>
                     </dl>
                   </div>
                 {/if}
@@ -3834,8 +4353,9 @@
             {:else}
               <ol class="tracks">
                 {#each localList as song, idx (`local-${searchScope}-${song.id}-${idx}`)}
-                  <li class="search-track">
-                    <button use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => playOnline(song)}><span class="thumb"><Artwork item={song}/></span><span class="track-name"><strong>{song.title}</strong><small>{song.detail}</small></span><Play size={16} /></button>
+                  {@const isDownloaded = downloadedIds.has(song.id)}
+                  <li class="search-track" class:offline-unavailable={isOffline && !isDownloaded}>
+                    <button use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => playOnline(song)}><span class="thumb"><Artwork item={song}/></span><span class="track-name"><strong>{song.title}{#if isDownloaded}<span class="offline-badge"><CheckCircle2 size={11} /> {t('已离线')}</span>{/if}</strong><small>{song.detail}</small></span><Play size={16} /></button>
                     <button class="icon" title={t('接下来播放')} disabled={busy} onclick={() => queueSongs([song],'next')}><ListMusic size={17}/></button>
                     <button class="icon" title={t('收藏')} aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={17} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
                   </li>
@@ -3843,7 +4363,7 @@
               </ol>
             {/if}
           {:else if searching}<p class="hint" role="status">{t('正在搜索…')}</p>
-          {:else if searchError}<div class="hint" role="alert">{searchError} <button class="pill" onclick={search}>{t('重试')}</button></div>
+          {:else if searchError}<div class="hint" role="alert">{searchError} <button class="pill" onclick={() => void search()}>{t('重试')}</button></div>
           {:else if !submitted}
             <div class="search-browse">
               {#if searchMoodShelves.length}
@@ -4062,8 +4582,9 @@
               <p class="hint">{t(searchTab === 'song' ? '找不到匹配的歌曲。' : '找不到匹配的影片。')}</p>
             {:else}
               <ol class="tracks">{#each listRows as song, idx (`${searchTab}-${song.id}-${idx}`)}
-                <li class="search-track">
-                  <button use:prefetchSong={song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => playOnline(song)}><span class="thumb"><Artwork item={song}/></span><span class="track-name"><strong>{song.title}</strong>{#if song.detail}<small class="artist-link" role="button" tabindex="0" onclick={e => { e.stopPropagation(); openArtistPage(song.detail, false, /^[\w-]{11}$/.test(song.id) ? song.id : undefined); }} onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openArtistPage(song.detail, false, /^[\w-]{11}$/.test(song.id) ? song.id : undefined); } }}>{song.detail}</small>{:else}<small></small>{/if}</span><Play size={16} /></button>
+                {@const isDownloaded = downloadedIds.has(song.id)}
+                <li class="search-track" class:offline-unavailable={isOffline && !isDownloaded}>
+                  <button use:prefetchSong={isOffline || isWeakNetwork ? null : song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => playOnline(song)}><span class="thumb"><Artwork item={song}/></span><span class="track-name"><strong>{song.title}{#if isDownloaded}<span class="offline-badge"><CheckCircle2 size={11} /> {t('已离线')}</span>{/if}</strong>{#if song.detail}<small class="artist-link" role="button" tabindex="0" onclick={e => { e.stopPropagation(); openArtistPage(song.detail, false, /^[\w-]{11}$/.test(song.id) ? song.id : undefined); }} onkeydown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openArtistPage(song.detail, false, /^[\w-]{11}$/.test(song.id) ? song.id : undefined); } }}>{song.detail}</small>{:else}<small></small>{/if}</span><Play size={16} /></button>
                   <button class="icon" title={t('接下来播放')} aria-label={'接下来播放 ' + song.title} disabled={busy} onclick={() => queueSongs([song],'next')}><ListMusic size={17}/></button>
                   <button class="icon" title={t('收藏')} aria-label={'收藏 ' + song.title} aria-pressed={favoriteIds.has(song.id)} onclick={() => toggleFavorite(song)}><Heart size={17} fill={favoriteIds.has(song.id) ? 'currentColor' : 'none'}/></button>
                 </li>
@@ -4402,9 +4923,9 @@
               {:else if commentsError}
                 <div class="empty-state"><MessageSquareText size={30}/><p>{commentsError}</p></div>
               {:else if !commentsData?.comments?.length}
-                <div class="empty-state"><MessageSquareText size={30}/><p>{currentSongId ? '暂无留言内容' : '请先播放一首在线歌曲'}</p></div>
+                <div class="empty-state"><MessageSquareText size={30}/><p>{t(currentSongId ? '暂无留言内容' : '请先播放一首在线歌曲')}</p></div>
               {:else}
-                {#if commentsData.total}<div class="comments-total">{commentsData.total} 则留言</div>{/if}
+                {#if commentsData.total}<div class="comments-total">{t(`${commentsData.total} 则留言`)}</div>{/if}
                 <ul class="comments-list">
                   {#each commentsData.comments as c (c.id)}
                     <li class="comment-row">
@@ -4458,9 +4979,11 @@
                 {#each playback.queue as name, index}
                   {@const qId = playback.queueIds?.[index]}
                   {@const qSong = playback.queueSongs?.[index] ?? (qId ? { id: qId, title: name, detail: '', cover: '' } : undefined)}
-                  <li class="queue-track" data-playing-row={playback.index===index}><button class:current={playback.index === index} aria-current={playback.index === index ? 'true' : undefined}
+                  {@const qDownloaded = !!qId && downloadedIds.has(qId)}
+                  {@const qUnavailable = isOffline && !!qId && /^[\w-]{11}$/.test(qId) && !qDownloaded}
+                  <li class="queue-track" class:offline-unavailable={qUnavailable} data-playing-row={playback.index===index}><button class:current={playback.index === index} aria-current={playback.index === index ? 'true' : undefined}
                     use:contextTrigger={() => qSong ? (coords => showTrackContextMenu(coords, qSong, { queueIndex: index, total: playback.queue.length, isCurrent: playback.index === index })) : null}
-                    onclick={() => control({type: 'play', value: index})} disabled={busy}><span>{index + 1}</span><span class="radio-cover"><Artwork item={qSong}/></span><span class="queue-text"><strong>{name}</strong>{#if qSong?.detail}<small>{qSong.detail}</small>{/if}</span>{#if playback.index === index}<AudioLines size={17}/>{/if}</button>
+                    onclick={() => control({type: 'play', value: index})} disabled={busy}><span>{index + 1}</span><span class="radio-cover"><Artwork item={qSong}/></span><span class="queue-text"><strong>{name}{#if qDownloaded}<span class="offline-badge"><CheckCircle2 size={10} /> {t('已离线')}</span>{/if}</strong>{#if qSong?.detail}<small>{qSong.detail}</small>{/if}</span>{#if playback.index === index}<AudioLines size={17}/>{/if}</button>
                     {#if queueEditing}
                       <div class="queue-row-actions">
                         <button class="icon" aria-label={'上移 ' + name} disabled={busy||index===0} onclick={() => control({type:'move_queue',value:[index,index-1]})}><ArrowUp size={15}/></button>
@@ -4475,7 +4998,7 @@
                   {#if radioError}<button class="pill" onclick={openRadio}>{t('重试')}</button>{/if}
                 </li>
                 {#if radioLoading}<li class="radio-hint" role="status">{t('正在获取相似歌曲…')}</li>
-                {:else if radioError}<li class="radio-hint">{radioError}</li>
+                {:else if radioError}<li class="radio-hint">{t(radioError)}</li>
                 {:else}
                   {#each allowedRadioTracks as song (song.id)}
                     <li><button disabled={busy} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} onclick={() => playOnline(song)}>
@@ -4518,7 +5041,7 @@
       </span>
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
         <button class="pill" onclick={() => void commandRemote(rSnap?.playing ? 'pause' : 'resume')}>
-          {rSnap?.playing ? '暂停远程' : '继续远程'}
+          {t(rSnap?.playing ? '暂停远程' : '继续远程')}
         </button>
         <button class="pill" onclick={() => void transferToRemote()}>{t('电脑歌转到此设备')}</button>
         <button class="pill" onclick={() => void transferToPc()}>{t('在本电脑续播')}</button>
@@ -4527,9 +5050,9 @@
     </div>
   {/if}
   {#if downloadMessage}
-    <div class="transfer-status" role="status"><span>{downloadMessage}</span>
-      {#if downloading}<button class="pill" disabled={cancelBatch} onclick={() => cancelBatch = true}>{cancelBatch ? '将停止' : '停止下载'}</button>
-      {:else}<button class="icon" aria-label="关闭下载提示" onclick={() => downloadMessage = ''}><X size={16}/></button>{/if}
+    <div class="transfer-status" role="status"><span>{t(downloadMessage)}</span>
+      {#if downloading}<button class="pill" disabled={cancelBatch} onclick={() => void cancelOfflineDownload()}>{t(cancelBatch ? '将停止' : '停止下载')}</button>
+      {:else}<button class="icon" aria-label={t('关闭下载提示')} onclick={() => downloadMessage = ''}><X size={16}/></button>{/if}
     </div>
   {/if}
 
@@ -4543,7 +5066,7 @@
     <button class="now" disabled={!current && !pending} use:contextTrigger={() => transportSong ? (coords => showTrackContextMenu(coords, transportSong)) : null} onclick={toggleNow} aria-label="打开正在播放">
       <span class="cover"><Artwork item={transportSong} eager /></span>
       <span class="metadata">
-        <strong>{transportSong?.title ?? (current || '未在播放')}</strong>
+        <strong>{transportSong?.title ?? (current || t('未在播放'))}</strong>
         {#if pending}
           <small>{t('正在准备音频…')}</small>
         {:else if transportSong?.detail}
@@ -4573,7 +5096,7 @@
       <div class="buttons">
         <button class="icon optional" aria-label="随机播放" title={t('随机播放')} aria-pressed={playback.shuffle} onclick={() => control({type: 'shuffle'})} disabled={busy || !current}><Shuffle size={18}/></button>
         <button class="icon" aria-label="上一首" title={t('上一首')} onclick={() => control({type: 'previous'})} disabled={busy || !current}><SkipBack size={19} /></button>
-        <button class="play" aria-label={playback.playing ? '暂停' : '播放'} onclick={() => control({type: 'toggle'})} disabled={busy || !playback.queue.length}>
+        <button class="play" aria-label={t(playback.playing ? '暂停' : '播放')} onclick={() => control({type: 'toggle'})} disabled={busy || !playback.queue.length}>
           {#if playback.playing}<Pause size={21} fill="currentColor" />{:else}<Play size={21} fill="currentColor" />{/if}
         </button>
         <button class="icon" aria-label="下一首" title={t('下一首')} onclick={() => control({type: 'next'})} disabled={busy || (!playback.hasNext && !nextRadio)}><SkipForward size={19} /></button>
@@ -4627,7 +5150,7 @@
       {#if miniMode}
         <button class="icon" aria-label="退出迷你模式" title={t('还原窗口大小')} onclick={() => void toggleMiniMode()}><PictureInPicture2 size={18}/></button>
       {:else}
-        <button class="icon" aria-label={view==='now' ? '收起正在播放' : '展开正在播放'} title={view==='now' ? '收起正在播放' : '展开正在播放'} disabled={!current && !pending} onclick={toggleNow}>
+        <button class="icon" aria-label={t(view==='now' ? '收起正在播放' : '展开正在播放')} title={t(view==='now' ? '收起正在播放' : '展开正在播放')} disabled={!current && !pending} onclick={toggleNow}>
           {#if view==='now'}<ChevronDown size={19}/>{:else}<ChevronUp size={19}/>{/if}
         </button>
       {/if}
@@ -4658,7 +5181,7 @@
     </div>
   {/if}
   {#if toastMessage}
-    <div class="toast-pill" role="status">{toastMessage}</div>
+    <div class="toast-pill" role="status">{t(toastMessage)}</div>
   {/if}
   {#if effectsModalOpen}
     {#await import('./AudioEffectsDialog.svelte') then { default: AudioEffectsDialog }}
@@ -4694,7 +5217,7 @@
     {#await import('./LyricTimingEditor.svelte') then { default: LyricTimingEditor }}
     <LyricTimingEditor
       song={editSong}
-      initialLines={lyricVersion?.lines ?? []}
+      initialLines={(lyricVersion?.lines ?? []).filter(l => l.text !== INTERLUDE_MARK)}
       playing={playback.playing}
       getPosition={() => {
         const elapsed = lyricClock.advancing ? Math.min(2.5, Math.max(0, (performance.now() - lyricClock.at) / 1000)) : 0;
@@ -4913,6 +5436,7 @@
       {#if tab === 'general'}
         <GeneralSettings {desktop} busy={busy||desktopBusy} {locale} {changeLocale} translate={t} {restoreQueue}
           setRestore={value=>void control({type:'restore_queue',value})} history={historyEnabled} {setHistory}
+          offlineMode={manualOfflineMode} {setOfflineMode}
           shortcuts={()=>goTo('shortcuts')} account={()=>{settingsOpen=false;openAccount();}} update={updateDesktop}/>
       {:else if tab === 'appearance'}
         <AppearanceSettings theme={themeId} changeTheme={id => { themeId = storeTheme(id).id; }} {appearance} change={changeAppearance} translate={t}
@@ -4983,6 +5507,9 @@
           {refreshStorage}
           openOfflineFolder={() => settingsAction('open_offline_folder')}
           clearLyrics={clearCache}
+          offlineMode={manualOfflineMode}
+          {isOnline}
+          {setOfflineMode}
           translate={t}
         />
       {:else if tab === 'about'}
@@ -4999,7 +5526,7 @@
           translate={t}
         />
       {/if}
-      {#if settingsMessage}<p class="settings-message" role="status">{settingsMessage}</p>{/if}
+      {#if settingsMessage}<p class="settings-message" role="status">{t(settingsMessage)}</p>{/if}
       {/snippet}
     </SettingsDialog>
     {/await}

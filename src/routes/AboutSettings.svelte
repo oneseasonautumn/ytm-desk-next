@@ -44,7 +44,7 @@
   } | null>(null);
   let updateError = $state('');
   let updateInstallMsg = $state('');
-  const ver = $derived(version || '1.1.5');
+  const ver = $derived(version || '1.1.6');
 
   function toggleIncludePreview(next: boolean) {
     includePreview = next;
@@ -82,9 +82,25 @@
 
   const releases = [
     {
+      ver: '1.1.6',
+      date: '21 Dec 2026',
+      current: true,
+      sections: [
+        {
+          title: '1.1.6 离线与弱网强化、返回逻辑、间奏与日语罗马音根治',
+          items: [
+            '全面加强离线与弱网体验：本地优先零网络播放、离线封面/歌词预缓存、磁盘级歌单快照、整单批量离线下载与「仅看已离线」筛选、弱网自动降码率与流媒体自动重连。',
+            '重构返回与快捷键逻辑：去重前进/后退历史栈、鼠标侧键与 Alt+方向键、Esc 分层关闭弹窗/沉浸模式。',
+            '修复歌词间奏与日语罗马音：自动补全长前奏/中段间奏「♪ ♪ ♪」，新增康熙部首归一化与整首歌日语锁定，彻底解决日语歌误转中文拼音问题。',
+            '补全 180+ 条 6 语种界面翻译，修复 localStorage 听歌统计配额溢出及多项并发竞态隐患。',
+          ],
+        },
+      ],
+    },
+    {
       ver: '1.1.5',
       date: '15 Dec 2026',
-      current: true,
+      current: false,
       sections: [
         {
           title: '1.1.5 沉浸模式、键盘 RGB 联动、Spotify 歌单导入与互联稳定性升级',

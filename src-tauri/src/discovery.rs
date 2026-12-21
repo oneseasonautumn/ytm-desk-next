@@ -405,9 +405,17 @@ fn request_ytm_authed_strict(
     if let Some(ref vd) = meta.visitor_data {
         req = req.header("X-Goog-Visitor-Id", vd);
     }
-    let mut resp = req
-        .send_json(body)
-        .map_err(|e| format!("无法连接 YouTube Music · {e}"))?;
+    let started = std::time::Instant::now();
+    let mut resp = match req.send_json(body) {
+        Ok(r) => {
+            crate::stream_mode::record_sample(started.elapsed(), true);
+            r
+        }
+        Err(e) => {
+            crate::stream_mode::record_sample(started.elapsed(), false);
+            return Err(format!("无法连接 YouTube Music · {e}"));
+        }
+    };
     let status = resp.status().as_u16();
     let text = resp.body_mut().read_to_string().unwrap_or_default();
     let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -482,6 +490,9 @@ pub(crate) fn request_hl(endpoint: &str, mut body: Value, hl: &str) -> Result<Va
 
 #[tauri::command]
 pub async fn report_ytm_playback(app: tauri::AppHandle, video_id: String) -> Result<bool, String> {
+    if crate::desktop_settings::is_offline_mode(&app) {
+        return Ok(false);
+    }
     let vid = video_id.trim().to_owned();
     if vid.len() != 11 || !vid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Ok(false);
@@ -1153,17 +1164,118 @@ pub async fn discover_cards(query: String, kind: String) -> Result<Vec<Item>, St
     .map_err(|e| e.to_string())?
 }
 
+fn static_kind(s: &str) -> &'static str {
+    match s {
+        "song" => "song",
+        "video" => "video",
+        "playlist" => "playlist",
+        "album" => "album",
+        "artist" => "artist",
+        "podcast" => "podcast",
+        "episode" => "episode",
+        _ => "song",
+    }
+}
+
+fn item_from_value(v: &Value) -> Option<Item> {
+    let id = v.get("id")?.as_str()?.to_owned();
+    let title = v.get("title")?.as_str()?.to_owned();
+    let detail = v.get("detail").and_then(Value::as_str).unwrap_or("").to_owned();
+    let cover = v.get("cover").and_then(Value::as_str).unwrap_or("").to_owned();
+    let cover_alternatives = v
+        .get("coverAlternatives")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let kind = static_kind(v.get("kind").and_then(Value::as_str).unwrap_or("song"));
+    let artist_id = v
+        .get("artistId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(Item {
+        id,
+        title,
+        detail,
+        cover,
+        cover_alternatives,
+        kind,
+        artist_id,
+    })
+}
+
+fn collection_page_from_value(v: &Value) -> Option<CollectionPage> {
+    let tracks: Vec<Item> = v
+        .get("tracks")?
+        .as_array()?
+        .iter()
+        .filter_map(item_from_value)
+        .collect();
+    if tracks.is_empty() {
+        return None;
+    }
+    let cover = v.get("cover").and_then(Value::as_str).unwrap_or("").to_owned();
+    let cover_alternatives = v
+        .get("coverAlternatives")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let header_artist = v
+        .get("headerArtist")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(CollectionPage {
+        cover,
+        cover_alternatives,
+        header_artist,
+        tracks,
+        continuation: None,
+    })
+}
+
 #[tauri::command]
 pub async fn account_history(app: tauri::AppHandle) -> Result<Vec<Item>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let auth = ytm_auth_headers(&app)
-            .ok_or_else(|| "请先登录 YouTube Music 账号以查看云端播放记录".to_string())?;
-        let j = request_hl_authed(
+        let cached_recents = || -> Option<Vec<Item>> {
+            let snap = crate::offline::load_snapshot_blocking(&app);
+            let items: Vec<Item> = snap
+                .recents
+                .iter()
+                .filter_map(item_from_value)
+                .collect();
+            (!items.is_empty()).then_some(items)
+        };
+        if crate::desktop_settings::is_offline_mode(&app) {
+            return Ok(cached_recents().unwrap_or_default());
+        }
+        let Some(auth) = ytm_auth_headers(&app) else {
+            if let Some(items) = cached_recents() {
+                return Ok(items);
+            }
+            return Err("请先登录 YouTube Music 账号以查看云端播放记录".to_string());
+        };
+        let j = match request_hl_authed(
             "browse",
             json!({"browseId": "FEmusic_history"}),
             "zh-CN",
             Some(&auth),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(items) = cached_recents() {
+                    return Ok(items);
+                }
+                return Err(err);
+            }
+        };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for track in extract_collection_tracks(&j, "") {
@@ -1184,6 +1296,15 @@ pub async fn account_history(app: tauri::AppHandle) -> Result<Vec<Item>, String>
                     }
                 }
             }
+        }
+        if !out.is_empty() {
+            let cached_vals: Vec<Value> = out
+                .iter()
+                .filter_map(|item| serde_json::to_value(item).ok())
+                .collect();
+            let _ = crate::offline::update_snapshot_blocking(&app, |snap| {
+                snap.recents = cached_vals;
+            });
         }
         Ok(out)
     })
@@ -1218,16 +1339,40 @@ fn collect_playlist_items(node: &Value, out: &mut Vec<Item>, seen: &mut HashSet<
 #[tauri::command]
 pub async fn account_playlists(app: tauri::AppHandle) -> Result<Vec<Item>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (cookie, auth_hdr, meta) = ytm_auth_session(&app, true)
-            .ok_or_else(|| "请先登录 YouTube Music 账号以同步歌单".to_string())?;
-        let j = request_ytm_authed_strict(
+        let cached_playlists = || -> Option<Vec<Item>> {
+            let snap = crate::offline::load_snapshot_blocking(&app);
+            let items: Vec<Item> = snap
+                .playlists
+                .iter()
+                .filter_map(item_from_value)
+                .collect();
+            (!items.is_empty()).then_some(items)
+        };
+        if crate::desktop_settings::is_offline_mode(&app) {
+            return Ok(cached_playlists().unwrap_or_default());
+        }
+        let Some((cookie, auth_hdr, meta)) = ytm_auth_session(&app, true) else {
+            if let Some(items) = cached_playlists() {
+                return Ok(items);
+            }
+            return Err("请先登录 YouTube Music 账号以同步歌单".to_string());
+        };
+        let j = match request_ytm_authed_strict(
             "browse",
             json!({"browseId": "FEmusic_liked_playlists"}),
             "zh-CN",
             &cookie,
             &auth_hdr,
             &meta,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(items) = cached_playlists() {
+                    return Ok(items);
+                }
+                return Err(err);
+            }
+        };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         collect_playlist_items(&j, &mut out, &mut seen);
@@ -1255,6 +1400,15 @@ pub async fn account_playlists(app: tauri::AppHandle) -> Result<Vec<Item>, Strin
             }
             next_token = find_collection_continuation(&page);
             pages += 1;
+        }
+        if !out.is_empty() {
+            let cached_vals: Vec<Value> = out
+                .iter()
+                .filter_map(|item| serde_json::to_value(item).ok())
+                .collect();
+            let _ = crate::offline::update_snapshot_blocking(&app, |snap| {
+                snap.playlists = cached_vals;
+            });
         }
         Ok(out)
     })
@@ -1412,8 +1566,40 @@ pub async fn collection_page(
     }
     let artist_hint = header_artist.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let auth = ytm_auth_headers(&app);
+        let cached_collection = || -> Option<CollectionPage> {
+            let snap = crate::offline::load_snapshot_blocking(&app);
+            if let Some(col_val) = snap.collections.get(&browse_id) {
+                if let Some(page) = collection_page_from_value(col_val) {
+                    return Some(page);
+                }
+            }
+            let tracks_val = snap.playlist_tracks.get(&browse_id)?;
+            let tracks: Vec<Item> = tracks_val
+                .iter()
+                .filter_map(item_from_value)
+                .collect();
+            if tracks.is_empty() {
+                return None;
+            }
+            Some(CollectionPage {
+                cover: tracks.first().map(|t| t.cover.clone()).unwrap_or_default(),
+                cover_alternatives: Vec::new(),
+                header_artist: artist_hint.clone(),
+                tracks,
+                continuation: None,
+            })
+        };
         if let Some(tok) = cont {
+            if crate::desktop_settings::is_offline_mode(&app) {
+                return Ok(CollectionPage {
+                    cover: String::new(),
+                    cover_alternatives: Vec::new(),
+                    header_artist: artist_hint,
+                    tracks: Vec::new(),
+                    continuation: None,
+                });
+            }
+            let auth = ytm_auth_headers(&app);
             let page = request_hl_authed("browse", json!({"continuation": tok}), "zh-CN", auth.as_ref())
                 .or_else(|_| request("browse", json!({"continuation": tok})))?;
             let tracks = extract_collection_tracks(&page, &artist_hint);
@@ -1426,17 +1612,46 @@ pub async fn collection_page(
                 continuation: next,
             });
         }
-        let j = request_hl_authed("browse", json!({"browseId": &browse_id}), "zh-CN", auth.as_ref())
-            .or_else(|_| request("browse", json!({"browseId": &browse_id})))?;
+        if crate::desktop_settings::is_offline_mode(&app) {
+            return cached_collection().ok_or_else(|| "离线模式下未找到该歌单的本地缓存".into());
+        }
+        let auth = ytm_auth_headers(&app);
+        let j = match request_hl_authed("browse", json!({"browseId": &browse_id}), "zh-CN", auth.as_ref())
+            .or_else(|_| request("browse", json!({"browseId": &browse_id})))
+        {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(cached) = cached_collection() {
+                    return Ok(cached);
+                }
+                return Err(err);
+            }
+        };
         let (details, ha) = collection_from_response_with_artist(&j);
         let next = find_collection_continuation(&j);
-        Ok(CollectionPage {
+        let result = CollectionPage {
             cover: details.cover,
             cover_alternatives: details.cover_alternatives,
             header_artist: ha,
             tracks: details.tracks,
             continuation: next,
-        })
+        };
+        if !result.tracks.is_empty() {
+            let tracks_vals: Vec<Value> = result
+                .tracks
+                .iter()
+                .filter_map(|item| serde_json::to_value(item).ok())
+                .collect();
+            let col_val = serde_json::to_value(&result).ok();
+            let bid = browse_id.clone();
+            let _ = crate::offline::update_snapshot_blocking(&app, |snap| {
+                snap.playlist_tracks.insert(bid.clone(), tracks_vals);
+                if let Some(cv) = col_val {
+                    snap.collections.insert(bid, cv);
+                }
+            });
+        }
+        Ok(result)
     })
     .await
     .map_err(|e| e.to_string())?

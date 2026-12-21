@@ -2,6 +2,7 @@
   import Artwork from '../Artwork.svelte';
   import { prefetchSong } from './prefetch-song';
   import { contextTrigger, showCollectionContextMenu, showTrackContextMenu } from './context-menu';
+  import { safeSetItem, writeCollectionCache } from './storage-quota';
   import { invoke } from '@tauri-apps/api/core';
   import { open } from '@tauri-apps/plugin-dialog';
   import { onMount } from 'svelte';
@@ -64,7 +65,7 @@
   let addSongOpen = $state(false);
 
   async function createCloudPlaylist() {
-    const title = window.prompt('请输入新歌单名称：')?.trim();
+    const title = window.prompt(t('请输入新歌单名称：'))?.trim();
     if (!title) return;
     await run(async () => {
       await invoke('cloud_playlist_create', { title });
@@ -75,7 +76,7 @@
 
   async function renameCloudPlaylist() {
     if (!list) return;
-    const title = window.prompt('重命名歌单：', list.title)?.trim();
+    const title = window.prompt(t('重命名歌单：'), list.title)?.trim();
     if (!title || title === list.title) return;
     const targetId = list.id;
     await run(async () => {
@@ -87,7 +88,7 @@
 
   async function deleteCloudPlaylist() {
     if (!list) return;
-    if (!window.confirm(`确定删除云端歌单「${list.title}」吗？此操作不可撤销。`)) return;
+    if (!window.confirm(t(`确定删除云端歌单「${list.title}」吗？此操作不可撤销。`))) return;
     const targetId = list.id;
     await run(async () => {
       await invoke('cloud_playlist_delete', { playlistId: targetId });
@@ -171,9 +172,10 @@
         onlibrary(rows, embedded);
       }
       message = `已成功同步 ${rows.length} 项内容`;
-      try {
-        localStorage.setItem('browser-library:' + key, JSON.stringify(rows));
-      } catch {
+      const persisted = key === 'lists'
+        ? safeSetItem('browser-library:lists', JSON.stringify(rows))
+        : writeCollectionCache('browser-library:' + key, rows);
+      if (!persisted) {
         message += '（仅本次会话可用）';
       }
     });
@@ -187,9 +189,7 @@
       await run(async () => {
         browserTracks = await invoke<Item[]>('collection_tracks', { id: 'VL' + item.id });
         if (browserTracks.length) {
-          try {
-            localStorage.setItem('browser-library:' + item.id, JSON.stringify(browserTracks));
-          } catch {}
+          writeCollectionCache('browser-library:' + item.id, browserTracks);
         } else {
           message = '未直接读取到此歌单公开曲目，可点击「读取私密歌单曲目」从登录窗口同步。';
         }
@@ -357,7 +357,7 @@
       </div>
       <div class="acc-meta">
         <div class="acc-title-row">
-          <h1>{alias || accountProfile?.name || 'YouTube Music 账号中心'}</h1>
+          <h1>{alias || accountProfile?.name || t('YouTube Music 账号中心')}</h1>
           <div class="acc-badges">
             <span class="acc-badge" class:ok={browserLists.length > 0}>
               <CheckCircle2 size={12} />
@@ -536,7 +536,7 @@
       <div class="side-card">
         <div class="side-head">
           <KeyRound size={17} />
-          <h3>{list ? list.title : 'Google API 官方授权'}</h3>
+          <h3>{list ? list.title : t('Google API 官方授权')}</h3>
         </div>
 
         {#if !connected}
@@ -566,14 +566,14 @@
                     class="multi-acc-switch"
                     disabled={busy || acc.id === accountStore.activeId}
                     onclick={() => switchAccount(acc.id)}
-                    title={acc.id === accountStore.activeId ? '当前使用中的账号' : '点击切换到此账号 / 品牌频道'}
+                    title={t(acc.id === accountStore.activeId ? '当前使用中的账号' : '点击切换到此账号 / 品牌频道')}
                   >
                     <span class="multi-acc-av">
                       {#if acc.avatar}<img src={acc.avatar} alt="" referrerpolicy="no-referrer" />{:else}<UserRound size={13} />{/if}
                     </span>
                     <span class="multi-acc-meta">
-                      <strong>{acc.name || 'Google 账号'}{acc.id === accountStore.activeId ? ' · 当前' : ''}</strong>
-                      {#if acc.handle || acc.isBrand}<small>{acc.handle || '品牌频道'}</small>{/if}
+                      <strong>{acc.name || t('Google 账号')}{acc.id === accountStore.activeId ? ` · ${t('当前')}` : ''}</strong>
+                      {#if acc.handle || acc.isBrand}<small>{acc.handle || t('品牌频道')}</small>{/if}
                     </span>
                   </button>
                   <button class="acc-btn small danger" disabled={busy} onclick={() => removeSavedAccount(acc.id)} title={t('退出此账号')}>
@@ -648,7 +648,7 @@
           {/if}
 
           {#if loaded && !items.length}
-            <p class="side-empty">{list ? '此歌单暂无公开曲目。' : '当前账号暂未创建歌单。'}</p>
+            <p class="side-empty">{t(list ? '此歌单暂无公开曲目。' : '当前账号暂未创建歌单。')}</p>
           {:else}
             <ol class="api-list">
               {#each items as item, idx (item.itemId || item.id)}
@@ -678,7 +678,7 @@
             </ol>
             {#if next}
               <button class="acc-btn small full" disabled={busy} onclick={() => run(() => load(true))}>
-                加载更多歌单
+                {t('加载更多歌单')}
               </button>
             {/if}
           {/if}

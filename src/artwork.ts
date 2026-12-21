@@ -4,11 +4,64 @@ const exactImageHosts = new Set(['music.youtube.com', 'www.gstatic.com', 'music.
 export type Cover = {
   id?: string;
   cover?: string;
+  localCover?: string;
   coverAlternatives?: string[];
 };
 
+let offlineArtworkPreferred = false;
+const localCoverRegistry = new Map<string, string>();
+
+function notifyArtworkUpdated() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('ytm-offline-covers-updated'));
+  }
+}
+
+export function setOfflineArtworkPreferred(offline: boolean) {
+  if (offlineArtworkPreferred === offline) return;
+  offlineArtworkPreferred = offline;
+  notifyArtworkUpdated();
+}
+
+export function setLocalCoverRegistry(entries: Record<string, string>) {
+  localCoverRegistry.clear();
+  for (const [id, url] of Object.entries(entries)) {
+    if (id && url) localCoverRegistry.set(id, url);
+  }
+  notifyArtworkUpdated();
+}
+
+export function registerLocalCover(id: string, url: string) {
+  if (id && url) {
+    localCoverRegistry.set(id, url);
+    notifyArtworkUpdated();
+  }
+}
+
+export function getLocalCover(id?: string): string | undefined {
+  return id ? localCoverRegistry.get(id) : undefined;
+}
+
+export function isLocalAssetUrl(raw?: string): boolean {
+  if (!raw) return false;
+  if (raw.startsWith('data:image/')) return true;
+  if (raw.length > 4096) return false;
+  try {
+    const url = new URL(raw);
+    return (
+      url.protocol === 'asset:' ||
+      ((url.protocol === 'http:' || url.protocol === 'https:') &&
+        (url.hostname === 'asset.localhost' || url.hostname === 'tauri.localhost'))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function safeArtwork(raw?: string): string | undefined {
-  if (!raw || raw.length > 4096) return undefined;
+  if (!raw) return undefined;
+  if (isLocalAssetUrl(raw)) return raw;
+  if (raw.length > 4096) return undefined;
   try {
     const url = new URL(raw.startsWith('//') ? `https:${raw}` : raw);
     if (url.protocol !== 'https:' || url.port || url.username || url.password) return undefined;
@@ -48,16 +101,25 @@ export function upgradeArtworkUrl(raw: string, size = 1200): string {
 }
 
 export function artworkSources(item?: Cover | null, other?: Cover | null): string[] {
-  const candidates = [item?.cover, ...(item?.coverAlternatives ?? []), other?.cover, ...(other?.coverAlternatives ?? [])];
+  const localItem = item?.localCover || getLocalCover(item?.id);
+  const localOther = other?.localCover || getLocalCover(other?.id);
+  const remoteCandidates = [item?.cover, ...(item?.coverAlternatives ?? []), other?.cover, ...(other?.coverAlternatives ?? [])];
+  const candidates = offlineArtworkPreferred
+    ? [localItem, localOther, ...remoteCandidates]
+    : [...remoteCandidates, localItem, localOther];
   const values: string[] = [];
   for (const raw of candidates) {
     const clean = safeArtwork(raw);
     if (!clean) continue;
+    if (isLocalAssetUrl(clean)) {
+      values.push(clean);
+      continue;
+    }
     const upgraded = safeArtwork(upgradeArtworkUrl(clean));
     if (upgraded && upgraded !== clean) values.push(upgraded);
     values.push(clean);
   }
-  if (item?.id && /^[\w-]{11}$/.test(item.id)) {
+  if (!offlineArtworkPreferred && item?.id && /^[\w-]{11}$/.test(item.id)) {
     values.push(
       `https://i.ytimg.com/vi/${item.id}/maxresdefault.jpg`,
       `https://i.ytimg.com/vi/${item.id}/sddefault.jpg`,

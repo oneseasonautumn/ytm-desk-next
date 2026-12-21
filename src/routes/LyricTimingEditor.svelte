@@ -122,9 +122,9 @@
   }
 
   function roleLabel(r: Row): string {
-    if (r.background) return '和声';
-    if (r.voice === 'v2') return '对唱';
-    return '主唱';
+    if (r.background) return t('和声');
+    if (r.voice === 'v2') return t('对唱');
+    return t('主唱');
   }
 
   function insertAfter(index: number) {
@@ -244,7 +244,9 @@
   }
 
   function onWindowKeydown(e: KeyboardEvent) {
+    if (e.defaultPrevented || e.isComposing) return;
     if (e.key === 'Escape') {
+      e.preventDefault();
       e.stopPropagation();
       if (importOpen) importOpen = false;
       else onclose();
@@ -257,9 +259,12 @@
       stampCurrentRow();
     }
   }
-</script>
 
-<svelte:window onkeydown={onWindowKeydown} />
+  onMount(() => {
+    window.addEventListener('keydown', onWindowKeydown, true);
+    return () => window.removeEventListener('keydown', onWindowKeydown, true);
+  });
+</script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -268,7 +273,7 @@
     <header class="te-head">
       <div>
         <h2 id="te-title">{t('可视化歌词打轴编辑器')}</h2>
-        <p>{song.title} · 按「空格」键或在播放到对应位置时点击「打轴当前行」</p>
+        <p>{song.title} · {t('按「空格」键或在播放到对应位置时点击「打轴当前行」')}</p>
       </div>
       <button class="te-close" aria-label={t('关闭打轴编辑器')} onclick={onclose}><X size={18} /></button>
     </header>
@@ -279,7 +284,7 @@
           <SkipBack size={14} /> −2s
         </button>
         <button class="te-btn primary" onclick={() => void oncontrol({ type: 'toggle' })}>
-          {#if playing}<Pause size={14} /> 暂停{:else}<Play size={14} /> 播放{/if}
+          {#if playing}<Pause size={14} /> {t('暂停')}{:else}<Play size={14} /> {t('播放')}{/if}
         </button>
         <button class="te-btn" onclick={() => void oncontrol({ type: 'seek', value: getPosition() + 2 })} title={t('快进 2 秒')}>
           +2s <SkipForward size={14} />
@@ -288,7 +293,7 @@
       </div>
       <div class="te-right">
         <button class="te-btn accent" onclick={stampCurrentRow}>
-          敲击打轴 第 {activeIndex + 1} 行 (Space)
+          {t(`敲击打轴 第 ${activeIndex + 1} 行 (Space)`)}
         </button>
       </div>
     </div>
@@ -315,7 +320,7 @@
       <button class="te-chip" onclick={() => shiftAll(-0.5)}><RotateCcw size={12} /> {t('整体 −0.5s')}</button>
       <button class="te-chip" onclick={() => shiftAll(0.5)}>{t('整体 +0.5s')}</button>
       <button class="te-chip" onclick={exportLrcFile}><Download size={13} /> {t('导出 .lrc')}</button>
-      {#if statusNote}<span class="te-status">{statusNote}</span>{/if}
+      {#if statusNote}<span class="te-status">{t(statusNote)}</span>{/if}
     </div>
 
     {#if importOpen}
@@ -380,7 +385,7 @@
     {/if}
 
     <footer class="te-foot">
-      <span>共 {rows.filter(r => r.text.trim()).length} 句有效歌词</span>
+      <span>{t(`共 ${rows.filter(r => r.text.trim()).length} 句有效歌词`)}</span>
       <div class="te-foot-actions">
         <button class="te-btn" onclick={onclose}>{t('取消')}</button>
         <button class="te-btn primary" onclick={saveVersion}><Save size={14} /> {t('保存并固定为当前歌词')}</button>

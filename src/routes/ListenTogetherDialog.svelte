@@ -135,7 +135,7 @@
 </script>
 
 <div class="lt-backdrop" role="presentation" onclick={onClose}>
-  <div class="lt-modal" role="dialog" aria-modal="true" aria-label={t('共同收听')} tabindex="-1" onkeydown={e => { if (e.key === 'Escape') onClose(); }} onclick={e => e.stopPropagation()}>
+  <div class="lt-modal" role="dialog" aria-modal="true" aria-label={t('共同收听')} tabindex="-1" onkeydown={e => { if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) { e.preventDefault(); e.stopPropagation(); onClose(); } }} onclick={e => e.stopPropagation()}>
     <header class="lt-head">
       <div class="lt-title-row">
         <Users size={20} class="lt-icon" />

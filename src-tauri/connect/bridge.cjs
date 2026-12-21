@@ -237,8 +237,19 @@ async function handleRpc(rpc) {
         } else {
           remoteState.snapshot = snap;
           if (['play-track', 'queue-play', 'next', 'previous', 'queue-shuffle', 'queue-repeat', 'queue-add', 'queue-add-next', 'receive'].includes(params.action)) {
-            try { remoteState.queue = await client.command(remoteState.connectedHost, remoteState.binding, 'queue'); } catch {}
+            try {
+              const nextQueue = await client.command(remoteState.connectedHost, peer, 'queue');
+              if (peer !== remoteState.binding) {
+                ok(snap);
+                break;
+              }
+              remoteState.queue = nextQueue;
+            } catch {}
           }
+        }
+        if (peer !== remoteState.binding) {
+          ok(snap);
+          break;
         }
         remoteState.warning = null;
         emitRemote();

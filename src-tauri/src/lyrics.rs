@@ -253,6 +253,14 @@ pub(crate) fn load_disk_enriched(
     let path = dir.join(format!("enriched_{}.json", video_hash(&key)));
     let val = read_json(&path, 6_000_000)?;
     let mut lines: Vec<Lyric> = serde_json::from_value(val["lines"].clone()).ok()?;
+    if lines.iter().any(|l| crate::lyrics_extra::has_kana(&l.text)) {
+        for line in &mut lines {
+            if crate::lyrics_extra::has_pinyin_tone_marks(&line.romanization) {
+                line.romanization.clear();
+                line.romanization_words.clear();
+            }
+        }
+    }
     finalize_line_word_ends(&mut lines);
     Some(lines)
 }
@@ -632,6 +640,84 @@ fn source_cooldown_only_after_repeated_slow_misses() {
     assert!(!health.cooling());
 }
 
+fn load_offline_lrc_version(app: &AppHandle, video_id: &str) -> Option<Version> {
+    let dir = crate::offline::offline_dir(app).ok()?;
+    let path = dir.join(format!("{video_id}.lrc"));
+    let text = fs::read_to_string(path).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let synced = parse_lyrics(&text);
+    if !synced.is_empty() {
+        return Some(Version {
+            id: "offline:lrc".into(),
+            name: "离线歌词 · LRC".into(),
+            synced: true,
+            lines: synced,
+        });
+    }
+    let plain = plain_lines(&text);
+    if !plain.is_empty() {
+        return Some(Version {
+            id: "offline:text".into(),
+            name: "离线歌词 · 文本".into(),
+            synced: false,
+            lines: plain,
+        });
+    }
+    None
+}
+
+pub(crate) fn prefetch_and_cache_lyrics_blocking(app: &AppHandle, song: &Song) -> bool {
+    if !crate::catalog::valid_id(&song.id)
+        || song.title.trim().is_empty()
+        || crate::desktop_settings::is_offline_mode(app)
+    {
+        return false;
+    }
+    if !load_disk_versions(app, &song.id).is_empty() {
+        return true;
+    }
+    let versions = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawn = |idx: usize, work: Box<dyn FnOnce() -> Vec<Version> + Send>| {
+            let sender = tx.clone();
+            scope.spawn(move || {
+                let mut batch = work();
+                batch.retain(|v| !v.lines.is_empty());
+                let _ = sender.send((idx, batch));
+            });
+        };
+        let s1 = song.clone();
+        spawn(0, Box::new(move || unison_lyrics(&s1, None)));
+        let s2 = song.clone();
+        spawn(1, Box::new(move || lyricsplus_lyrics(&s2, None)));
+        let s3 = song.clone();
+        spawn(2, Box::new(move || lrclib(&s3, None)));
+        let s4 = song.clone();
+        spawn(3, Box::new(move || kugou_lyrics(&s4, None)));
+        drop(tx);
+
+        let mut batches = std::collections::BTreeMap::new();
+        for (idx, batch) in rx {
+            if !batch.is_empty() {
+                batches.insert(idx, batch);
+            }
+        }
+        let mut seen = HashSet::new();
+        batches
+            .into_values()
+            .flatten()
+            .filter(|v| seen.insert(v.id.clone()))
+            .collect::<Vec<_>>()
+    });
+    if versions.is_empty() {
+        return false;
+    }
+    save_queried_versions(app, song, &versions, &[], false);
+    true
+}
+
 #[tauri::command]
 pub async fn song_lyrics(
     app: AppHandle,
@@ -639,6 +725,7 @@ pub async fn song_lyrics(
     duration: Option<f64>,
     providers: Option<Vec<String>>,
     force_refresh: Option<bool>,
+    offline_only: Option<bool>,
     on_progress: tauri::ipc::Channel<Vec<Version>>,
 ) -> Result<LyricsFetch, String> {
     if !crate::catalog::valid_id(&song.id)
@@ -664,19 +751,33 @@ pub async fn song_lyrics(
         let _ = perform_electron_migration(&app, false);
         let preferred_source = load_source_choice(&app, &song.id);
         let force = force_refresh.unwrap_or(false);
+        let offline_fast = offline_only.unwrap_or(false) || crate::desktop_settings::is_offline_mode(&app);
         let mut legacy_versions = load_legacy_versions_for_id(&app, &song.id);
         if let Some(dir) = cache_dir(&app) { legacy_versions.extend(connect_sync::mobile(&dir,&song.id)); }
+        if let Some(off_lrc) = load_offline_lrc_version(&app, &song.id) {
+            legacy_versions.push(off_lrc);
+        }
         let disk = cache_dir(&app).and_then(|dir| read_json(
             &dir.join(format!("next_{}.json", video_hash(&song.id))), 8_000_000
         )).unwrap_or_default();
         let disk_versions = serde_json::from_value::<Vec<Version>>(disk["versions"].clone()).unwrap_or_default();
-        if !force && !disk_versions.is_empty() && cache_covers(&disk, &req_providers) {
+        if offline_fast || (!force && !disk_versions.is_empty() && cache_covers(&disk, &req_providers)) {
             let mut cached_versions = Vec::new();
             let mut seen_cached = HashSet::new();
-            for v in legacy_versions.into_iter().chain(disk_versions.into_iter()) {
+            for v in disk_versions.into_iter().chain(legacy_versions.into_iter()) {
                 if seen_cached.insert(v.id.clone()) {
                     cached_versions.push(v);
                 }
+            }
+            if let Some(ref pref) = preferred_source {
+                let target_id = map_source_key_to_version_id(pref);
+                if let Some(pos) = cached_versions.iter().position(|v| v.id == target_id || v.id == *pref) {
+                    let item = cached_versions.remove(pos);
+                    cached_versions.insert(0, item);
+                }
+            }
+            if !cached_versions.is_empty() {
+                let _ = on_progress.send(cached_versions.clone());
             }
             crate::logger::log_event(
                 &app,
@@ -685,6 +786,7 @@ pub async fn song_lyrics(
                     "idLen": song.id.len(),
                     "versions": cached_versions.len(),
                     "cacheHit": true,
+                    "offlineFast": offline_fast,
                     "elapsedMs": started.elapsed().as_millis() as u64,
                 }),
             );
@@ -1279,7 +1381,16 @@ pub(crate) fn parse_ttml(raw: &str) -> Vec<Lyric> {
                 background: p_background,
                 voice: p_voice,
             });
+        } else if begin.is_some() {
+            lines.push(Lyric {
+                time: line_start,
+                text: String::new(),
+                ..Default::default()
+            });
         }
+    }
+    if !lines.iter().any(|l| !l.text.is_empty()) {
+        return Vec::new();
     }
     lines.sort_by(|a, b| a.time.total_cmp(&b.time));
     finalize_line_word_ends(&mut lines);

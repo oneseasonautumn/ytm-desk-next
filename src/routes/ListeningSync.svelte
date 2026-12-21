@@ -80,7 +80,7 @@
   {#if status?.lastfmResult}<p class="settings-message">{t(status.lastfmResult)}</p>{/if}
 </section>
 {#if status?.queued}<p class="settings-message">{t(`待同步 ${status.queued} 条`)}</p>{/if}
-{#if message}<p class="settings-message" role="alert">{message}</p>{/if}
+{#if message}<p class="settings-message" role="alert">{t(message)}</p>{/if}
 
 <style>
   h3 {margin:22px 0 3px;font-size:15px}

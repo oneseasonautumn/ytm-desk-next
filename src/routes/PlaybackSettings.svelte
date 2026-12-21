@@ -592,7 +592,7 @@
           <option value="favorites">{t('我喜欢的收藏')}</option>
           <option value="history">{t('最近常听记录')}</option>
           {#each localPlaylistChoices as pl (pl.id)}
-            <option value={pl.id}>本地歌单 · {pl.name}</option>
+            <option value={pl.id}>{t('本地歌单')} · {pl.name}</option>
           {/each}
         </select>
       </label>

@@ -144,7 +144,7 @@
       void update(undefined, defaults);
     }}
   >
-    恢复默认组合键
+    {t('恢复默认组合键')}
   </button>
 </div>
 
@@ -206,7 +206,7 @@
 </div>
 
 {#if hint}
-  <p class="settings-message" role="status">{hint}</p>
+  <p class="settings-message" role="status">{t(hint)}</p>
 {/if}
 
 <h3 class="settings-group-title in-window-title">{t('桌面悬浮窗全局快捷键')}</h3>

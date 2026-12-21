@@ -677,10 +677,13 @@ impl Player {
         let Some(app) = self.app.as_ref() else {
             return;
         };
+        if crate::desktop_settings::is_offline_mode(app) || crate::stream_mode::is_poor_network() {
+            return;
+        }
         let Some(path) = self.index.and_then(|index| self.queue.get(index)) else {
             return;
         };
-        if path.is_file()
+        if path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
             || (crate::catalog::preferred_mpv(app).is_none()
                 && crate::catalog::audio_host(app).is_none())
         {
@@ -689,6 +692,9 @@ impl Player {
         let Some(song) = self.online.get(path) else {
             return;
         };
+        if crate::catalog::cached_disk_audio(app, &song.id).is_some() {
+            return;
+        }
         let id = song.id.clone();
         let app = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -913,7 +919,7 @@ impl Player {
             .as_ref()
             .filter(|_| allow_native)
             .and_then(crate::catalog::preferred_mpv);
-        let effective_disk = if path.is_file() {
+        let effective_disk = if path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             Some(path.to_path_buf())
         } else if let Some((app, song)) = self.app.as_ref().zip(self.online.get(path)) {
             crate::catalog::cached_disk_audio(app, &song.id)
@@ -924,6 +930,9 @@ impl Player {
             return self.open_disk_path(&disk_path, position, mpv.as_deref(), helper.as_deref());
         }
         if let Some((app, song)) = self.app.as_ref().zip(self.online.get(path)) {
+            if crate::desktop_settings::is_offline_mode(app) {
+                return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
+            }
             let stream = crate::catalog::resolved_audio(app, &song.id);
             if allow_stream {
                 if let Some(resolved) = &stream {
@@ -1158,7 +1167,9 @@ impl Player {
                     self.native = None;
                 }
                 NativeStatus::Failed(native_error) => {
-                    if self.transport.ends_with("-stream") { crate::stream_mode::observe(true); }
+                    if self.transport.ends_with("-stream") || self.transport == "libmpv-hls" {
+                        crate::stream_mode::record_failure();
+                    }
                     let position = session.position;
                     let was_paused = session.paused;
                     let was_stream = matches!(self.transport, "windows-stream" | "libmpv-stream");
@@ -1921,20 +1932,25 @@ pub(crate) fn parse_lyrics(contents: &str) -> Vec<Lyric> {
             }
         }
         let (clean_text, parsed_words) = parse_enhanced_lrc_words(body, timestamps[0]);
-        if !clean_text.trim().is_empty() {
-            let line_text = clean_text.trim().to_owned();
-            for (idx, time) in timestamps.into_iter().enumerate() {
-                let words = if idx == 0 { parsed_words.clone() } else { Vec::new() };
-                lyrics.push(Lyric {
-                    time,
-                    text: line_text.clone(),
-                    words,
-                    background,
-                    voice: voice.clone(),
-                    ..Default::default()
-                });
-            }
+        let line_text = clean_text.trim().to_owned();
+        for (idx, time) in timestamps.into_iter().enumerate() {
+            let words = if idx == 0 && !line_text.is_empty() {
+                parsed_words.clone()
+            } else {
+                Vec::new()
+            };
+            lyrics.push(Lyric {
+                time,
+                text: line_text.clone(),
+                words,
+                background: if line_text.is_empty() { false } else { background },
+                voice: if line_text.is_empty() { String::new() } else { voice.clone() },
+                ..Default::default()
+            });
         }
+    }
+    if !lyrics.iter().any(|l| !l.text.is_empty()) {
+        return Vec::new();
     }
     lyrics.sort_by(|a, b| a.time.total_cmp(&b.time));
     finalize_line_word_ends(&mut lyrics);
@@ -2016,7 +2032,9 @@ pub(crate) fn finalize_line_word_ends(lines: &mut [Lyric]) {
                 if words[j].end <= words[j].start {
                     let next_w = words.get(j + 1).map(|w| w.start).filter(|s| *s > words[j].start);
                     words[j].end = next_w
-                        .or(fallback_end.filter(|e| *e > words[j].start))
+                        .or(fallback_end
+                            .filter(|e| *e > words[j].start)
+                            .map(|e| e.min(words[j].start + 3.0)))
                         .unwrap_or(words[j].start + 0.45);
                 }
             }

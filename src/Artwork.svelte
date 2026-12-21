@@ -1,10 +1,20 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { Disc3 } from '@lucide/svelte';
   import { artworkSources, type Cover } from './artwork';
   let { item, fallback, alt = '', eager = false }: {
     item?: Cover | null; fallback?: Cover | null; alt?: string; eager?: boolean;
   } = $props();
-  const sources = $derived(artworkSources(item, fallback));
+  let coverRevision = $state(0);
+  onMount(() => {
+    const onCoversUpdated = () => { coverRevision += 1; };
+    window.addEventListener('ytm-offline-covers-updated', onCoversUpdated);
+    return () => window.removeEventListener('ytm-offline-covers-updated', onCoversUpdated);
+  });
+  const sources = $derived.by(() => {
+    void coverRevision;
+    return artworkSources(item, fallback);
+  });
   const sourceKey = $derived(sources.join('\n'));
   let failures = $state<Record<string, boolean>>({});
   const current = $derived(sources.find(source => !failures[source]));

@@ -170,7 +170,7 @@
 </script>
 
 <div class="pt-backdrop" role="presentation" onclick={onclose}>
-  <div class="pt-modal" role="dialog" aria-modal="true" tabindex="-1" aria-label={t('歌单工具箱')} onclick={e => e.stopPropagation()} onkeydown={e => { if (e.key === 'Escape') onclose(); }}>
+  <div class="pt-modal" role="dialog" aria-modal="true" tabindex="-1" aria-label={t('歌单工具箱')} onclick={e => e.stopPropagation()} onkeydown={e => { if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) { e.preventDefault(); e.stopPropagation(); onclose(); } }}>
     <header class="pt-head">
       <div class="pt-tabs">
         <button type="button" class="pt-tab" class:active={tab === 'import'} onclick={() => (tab = 'import')}>

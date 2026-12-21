@@ -215,15 +215,15 @@
         <div class="remote-head">
           <span class="device-chip">
             {#if connected.kind === 'phone'}<Smartphone size={14} />{:else}<Monitor size={14} />{/if}
-            正在控制：{connected.name}
+            {t(`正在控制：${connected.name}`)}
           </span>
           <small>{connected.address}</small>
         </div>
 
         {#if snap?.title || snap?.id}
           <div class="remote-now">
-            <strong>{snap.title || '未知曲目'}</strong>
-            <small>{snap.artist || '未知歌手'}</small>
+            <strong>{snap.title || t('未知曲目')}</strong>
+            <small>{snap.artist || t('未知歌手')}</small>
           </div>
         {:else}
           <p class="devices-desc">{t('目标设备当前空闲，点选曲库歌曲或下方控制即可远程播放。')}</p>
@@ -255,7 +255,7 @@
 
         {#if remoteStatus?.queue?.items && remoteStatus.queue.items.length > 0}
           <div class="remote-queue">
-            <small class="queue-label">远程播放队列 ({remoteStatus.queue.items.length})</small>
+            <small class="queue-label">{t(`远程播放队列 (${remoteStatus.queue.items.length})`)}</small>
             {#each remoteStatus.queue.items.slice(0, 8) as entry (`${entry.index}:${entry.id}`)}
               <button
                 class="queue-row"

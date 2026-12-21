@@ -267,23 +267,32 @@ pub(crate) fn preferred_mpv(app: &AppHandle) -> Option<PathBuf> {
     mpv_selected(app).then(|| mpv_host(app)).flatten()
 }
 
+pub(crate) fn existing_offline_audio(app: &AppHandle, id: &str) -> Option<PathBuf> {
+    if !valid_id(id) {
+        return None;
+    }
+    let off = offline_path(app, id).ok()?;
+    for ext in ["m4a", "webm", "opus", "mp3", "flac"] {
+        let p = off.with_extension(ext);
+        if p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 pub(crate) fn cached_disk_audio(app: &AppHandle, id: &str) -> Option<PathBuf> {
     if !valid_id(id) {
         return None;
     }
-    if let Ok(off) = offline_path(app, id) {
-        for ext in ["m4a", "webm"] {
-            let p = off.with_extension(ext);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
+    if let Some(p) = existing_offline_audio(app, id) {
+        return Some(p);
     }
     let cache = app.state::<OnlineCache>();
     let dir = &cache.directory;
     for ext in ["m4a", "webm"] {
         let p = dir.join(format!("{id}.{ext}"));
-        if p.is_file() {
+        if p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Some(p);
         }
     }
@@ -367,13 +376,16 @@ pub(crate) fn prepare_next_audio(
         )
         .ok();
     }
-    if path.is_file() {
+    if path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
         return crate::native_audio::Session::prepare_mpv(
             &executable,
             &path.to_string_lossy(),
             false,
         )
         .ok();
+    }
+    if crate::desktop_settings::is_offline_mode(app) || crate::stream_mode::is_poor_network() {
+        return None;
     }
     let song_id = song_id?;
     let stream = resolved_audio(app, song_id)?;
@@ -526,6 +538,9 @@ fn resolved_audio_inner(
     id: &str,
     allow_slow: bool,
 ) -> Option<crate::audio_source::ResolvedStream> {
+    if crate::desktop_settings::is_offline_mode(app) {
+        return None;
+    }
     let cache = app.state::<OnlineCache>();
     let track = {
         let mut entries = cache.resolved.lock().ok()?;
@@ -625,6 +640,9 @@ pub async fn prefetch_online_song(app: AppHandle, id: String) -> Result<(), Stri
     if !valid_id(&id) {
         return Err("无效的歌曲编号".into());
     }
+    if crate::desktop_settings::is_offline_mode(&app) || crate::stream_mode::is_poor_network() {
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let cache = app.state::<OnlineCache>();
         let Ok(_slot) = cache.prefetching.try_lock() else {
@@ -642,7 +660,11 @@ pub async fn prefetch_online_song(app: AppHandle, id: String) -> Result<(), Stri
 }
 
 pub(crate) fn prefetch_track_url_async(app: &AppHandle, id: String) {
-    if !valid_id(&id) || cached_disk_audio(app, &id).is_some() {
+    if !valid_id(&id)
+        || crate::desktop_settings::is_offline_mode(app)
+        || crate::stream_mode::is_poor_network()
+        || cached_disk_audio(app, &id).is_some()
+    {
         return;
     }
     let app = app.clone();
@@ -831,11 +853,150 @@ pub struct OfflineSongMeta {
     #[serde(default)]
     pub artwork: String,
     #[serde(default)]
+    pub local_cover_path: String,
+    #[serde(default)]
+    pub has_local_cover: bool,
+    #[serde(default)]
     pub saved_at: u64,
     #[serde(default)]
     pub bytes: u64,
     #[serde(default)]
     pub has_lrc: bool,
+}
+
+pub(crate) fn load_offline_meta(app: &AppHandle, id: &str) -> Option<OfflineSongMeta> {
+    if !valid_id(id) {
+        return None;
+    }
+    let meta_path = offline_path(app, id).ok()?.with_extension("json");
+    std::fs::read_to_string(meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<OfflineSongMeta>(&s).ok())
+}
+
+pub(crate) fn save_offline_song_blocking(
+    app: &AppHandle,
+    id: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    artwork: Option<String>,
+    lrc: Option<String>,
+) -> Result<OfflineSongMeta, String> {
+    if !valid_id(&id) {
+        return Err("无效的歌曲".into());
+    }
+    let cache = app.state::<OnlineCache>();
+    let offline = offline_path(app, &id)?;
+    let dir = offline.parent().ok_or("离线目录不可用")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let existing_audio = existing_offline_audio(app, &id);
+    let final_audio = if let Some(existing) = existing_audio {
+        existing
+    } else {
+        let source = if let Some(cached) = cached_disk_audio(app, &id) {
+            cached
+        } else {
+            if crate::desktop_settings::is_offline_mode(app) {
+                return Err("离线模式下无法下载新歌曲".into());
+            }
+            let stream_url = resolved_audio(app, &id)
+                .filter(|s| !s.is_hls && !s.is_opus)
+                .map(|s| s.url);
+            prepare_song(&cache, audio_tools(app)?, &id, stream_url.as_deref())?
+        };
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("m4a");
+        let target = offline.with_extension(ext);
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        std::io::copy(
+            &mut std::fs::File::open(source).map_err(|e| e.to_string())?,
+            &mut temp,
+        )
+        .map_err(|e| e.to_string())?;
+        match temp.persist_noclobber(&target) {
+            Ok(_) => target,
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => target,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if let Some(lrc_text) = lrc.filter(|s| !s.trim().is_empty()) {
+        let _ = crate::resume::write(&offline.with_extension("lrc"), lrc_text.as_bytes());
+    }
+    let prev_meta = load_offline_meta(app, &id);
+    let resolved_title = title
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| prev_meta.as_ref().map(|m| m.title.clone()).filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| id.clone());
+    let resolved_artist = artist
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| prev_meta.as_ref().map(|m| m.artist.clone()))
+        .unwrap_or_default();
+    let resolved_album = album
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| prev_meta.as_ref().map(|m| m.album.clone()))
+        .unwrap_or_default();
+    let resolved_artwork = artwork
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| prev_meta.as_ref().map(|m| m.artwork.clone()))
+        .unwrap_or_default();
+
+    // Cache cover art locally in <offline_dir>/covers/<id>.jpg
+    let local_cover = if !resolved_artwork.trim().is_empty() {
+        crate::offline::download_and_save_offline_cover(app, &id, &resolved_artwork)
+    } else {
+        crate::offline::existing_offline_cover(app, &id)
+    };
+    let local_cover_path = local_cover
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let has_local_cover = local_cover.is_some();
+
+    // Pre-fetch and persist synced lyrics to disk cache if missing
+    let mut has_lrc = offline.with_extension("lrc").is_file()
+        || !crate::lyrics::load_disk_versions(app, &id).is_empty();
+    if !has_lrc && !resolved_title.trim().is_empty() && resolved_title != id {
+        let song_for_lyrics = Song {
+            id: id.clone(),
+            title: resolved_title.clone(),
+            detail: resolved_artist.clone(),
+            cover: resolved_artwork.clone(),
+        };
+        if crate::lyrics::prefetch_and_cache_lyrics_blocking(app, &song_for_lyrics) {
+            has_lrc = true;
+        }
+    }
+
+    let bytes = std::fs::metadata(&final_audio).map(|m| m.len()).unwrap_or(0);
+    let saved_at = prev_meta
+        .as_ref()
+        .map(|m| m.saved_at)
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        });
+    let meta = OfflineSongMeta {
+        id: id.clone(),
+        title: resolved_title,
+        artist: resolved_artist,
+        album: resolved_album,
+        artwork: resolved_artwork,
+        local_cover_path,
+        has_local_cover,
+        saved_at,
+        bytes,
+        has_lrc,
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&meta) {
+        let _ = crate::resume::write(&offline.with_extension("json"), &json);
+    }
+    Ok(meta)
 }
 
 #[tauri::command]
@@ -852,66 +1013,7 @@ pub async fn save_offline_song(
         return Err("无效的歌曲".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let cache = app.state::<OnlineCache>();
-        let offline = offline_path(&app, &id)?;
-        let dir = offline.parent().ok_or("离线目录不可用")?;
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let existing_audio = ["m4a", "webm", "opus", "mp3"]
-            .into_iter()
-            .map(|e| offline.with_extension(e))
-            .find(|p| p.is_file());
-        let final_audio = if let Some(existing) = existing_audio {
-            existing
-        } else {
-            let source = if let Some(cached) = cached_disk_audio(&app, &id) {
-                cached
-            } else {
-                let stream_url = resolved_audio(&app, &id)
-                    .filter(|s| !s.is_hls && !s.is_opus)
-                    .map(|s| s.url);
-                prepare_song(&cache, audio_tools(&app)?, &id, stream_url.as_deref())?
-            };
-            let ext = source
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("m4a");
-            let target = offline.with_extension(ext);
-            let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-            std::io::copy(
-                &mut std::fs::File::open(source).map_err(|e| e.to_string())?,
-                &mut temp,
-            )
-            .map_err(|e| e.to_string())?;
-            match temp.persist_noclobber(&target) {
-                Ok(_) => target,
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => target,
-                Err(e) => return Err(e.to_string()),
-            }
-        };
-        if let Some(lrc_text) = lrc.filter(|s| !s.trim().is_empty()) {
-            let _ = std::fs::write(offline.with_extension("lrc"), lrc_text);
-        }
-        let has_lrc = offline.with_extension("lrc").is_file();
-        let bytes = std::fs::metadata(&final_audio).map(|m| m.len()).unwrap_or(0);
-        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let meta = OfflineSongMeta {
-                id: id.clone(),
-                title: t,
-                artist: artist.unwrap_or_default(),
-                album: album.unwrap_or_default(),
-                artwork: artwork.unwrap_or_default(),
-                saved_at: now,
-                bytes,
-                has_lrc,
-            };
-            if let Ok(json) = serde_json::to_string_pretty(&meta) {
-                let _ = std::fs::write(offline.with_extension("json"), json);
-            }
-        }
+        save_offline_song_blocking(&app, id, title, artist, album, artwork, lrc)?;
         Ok(())
     })
     .await
@@ -938,7 +1040,7 @@ pub async fn list_offline_songs(app: AppHandle) -> Result<Vec<OfflineSongMeta>, 
                     continue;
                 }
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if !matches!(ext, "m4a" | "webm" | "opus" | "mp3") {
+                if !matches!(ext, "m4a" | "webm" | "opus" | "mp3" | "flac") {
                     continue;
                 }
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -948,7 +1050,17 @@ pub async fn list_offline_songs(app: AppHandle) -> Result<Vec<OfflineSongMeta>, 
                     continue;
                 }
                 let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let has_lrc = path.with_extension("lrc").is_file();
+                if bytes == 0 {
+                    continue;
+                }
+                let has_lrc = path.with_extension("lrc").is_file()
+                    || !crate::lyrics::load_disk_versions(&app, stem).is_empty();
+                let local_cover = crate::offline::existing_offline_cover(&app, stem);
+                let local_cover_path = local_cover
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let has_local_cover = local_cover.is_some();
                 let meta_path = path.with_extension("json");
                 let meta = std::fs::read_to_string(&meta_path)
                     .ok()
@@ -956,6 +1068,8 @@ pub async fn list_offline_songs(app: AppHandle) -> Result<Vec<OfflineSongMeta>, 
                     .map(|mut m| {
                         m.bytes = bytes;
                         m.has_lrc = has_lrc;
+                        m.local_cover_path = local_cover_path.clone();
+                        m.has_local_cover = has_local_cover;
                         m
                     })
                     .unwrap_or_else(|| OfflineSongMeta {
@@ -964,6 +1078,8 @@ pub async fn list_offline_songs(app: AppHandle) -> Result<Vec<OfflineSongMeta>, 
                         artist: String::new(),
                         album: String::new(),
                         artwork: String::new(),
+                        local_cover_path,
+                        has_local_cover,
                         saved_at: 0,
                         bytes,
                         has_lrc,
@@ -986,10 +1102,15 @@ pub async fn remove_offline_song(app: AppHandle, id: String) -> Result<(), Strin
     }
     tauri::async_runtime::spawn_blocking(move || {
         let base = offline_path(&app, &id)?;
-        for ext in ["m4a", "webm", "opus", "mp3", "json", "lrc", "jpg"] {
+        for ext in ["m4a", "webm", "opus", "mp3", "flac", "json", "lrc", "jpg"] {
             let p = base.with_extension(ext);
             if p.exists() {
                 let _ = std::fs::remove_file(p);
+            }
+        }
+        if let Ok(cover) = crate::offline::offline_cover_path(&app, &id) {
+            if cover.exists() {
+                let _ = std::fs::remove_file(cover);
             }
         }
         Ok(())
@@ -1016,12 +1137,11 @@ fn check_song(song: &Song) -> Result<(), String> {
 }
 
 pub(crate) fn queue_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
-    let offline = offline_path(app, id)?;
-    for ext in ["m4a", "webm", "opus", "mp3"] {
-        let p = offline.with_extension(ext);
-        if p.is_file() {
-            return Ok(p);
-        }
+    if let Some(p) = existing_offline_audio(app, id) {
+        return Ok(p);
+    }
+    if let Some(p) = cached_disk_audio(app, id) {
+        return Ok(p);
     }
     Ok(app
         .state::<OnlineCache>()
@@ -1035,8 +1155,13 @@ fn prepare_playback(
     path: &std::path::Path,
     reuse_resident_mpv: bool,
 ) -> Result<Option<crate::native_audio::Session>, String> {
-    if path.is_file() || cached_disk_audio(app, id).is_some() {
+    let has_local = path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+        || cached_disk_audio(app, id).is_some();
+    if has_local {
         return Ok(None);
+    }
+    if crate::desktop_settings::is_offline_mode(app) {
+        return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
     }
     let helper = audio_host(app);
     let mpv = preferred_mpv(app);
@@ -1156,7 +1281,9 @@ pub(crate) async fn queue_collection(
         None => command,
     };
     let snap = playback.request(command).await?;
-    crate::phone::spawn_title_enrichment(app_for_enrich, pb_for_enrich, enrich_list);
+    if !crate::desktop_settings::is_offline_mode(&app_for_enrich) {
+        crate::phone::spawn_title_enrichment(app_for_enrich, pb_for_enrich, enrich_list);
+    }
     Ok(snap)
 }
 
@@ -1167,18 +1294,35 @@ pub(crate) async fn play_song(
 ) -> Result<crate::playback::Snapshot, String> {
     check_song(&song)?;
     let selection = playback.begin_selection();
+    let offline_mode = crate::desktop_settings::is_offline_mode(&app);
     if song.title.trim().is_empty() || song.title.trim() == song.id {
-        let looked = crate::phone::lookup_song(song.id.clone()).await;
-        if !looked.title.is_empty() {
-            song.title = looked.title;
-        }
-        if song.detail.trim().is_empty() && !looked.detail.is_empty() {
-            song.detail = looked.detail;
+        if let Some(meta) = load_offline_meta(&app, &song.id) {
+            if !meta.title.trim().is_empty() {
+                song.title = meta.title;
+            }
+            if song.detail.trim().is_empty() && !meta.artist.trim().is_empty() {
+                song.detail = meta.artist;
+            }
+            if song.cover.trim().is_empty() && !meta.artwork.trim().is_empty() {
+                song.cover = meta.artwork;
+            }
+        } else if !offline_mode {
+            let looked = crate::phone::lookup_song(song.id.clone()).await;
+            if !looked.title.is_empty() {
+                song.title = looked.title;
+            }
+            if song.detail.trim().is_empty() && !looked.detail.is_empty() {
+                song.detail = looked.detail;
+            }
         }
     }
     selection.check()?;
     let title_cached = crate::phone::apply_cached_bilingual_title(&app, &mut song);
-    let enrich_song = if title_cached { None } else { Some(song.clone()) };
+    let enrich_song = if title_cached || offline_mode {
+        None
+    } else {
+        Some(song.clone())
+    };
     let app_for_enrich = app.clone();
     let id = song.id.clone();
     let player = playback.clone();

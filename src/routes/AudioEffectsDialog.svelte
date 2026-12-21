@@ -213,7 +213,8 @@
 
 <svelte:window
   onkeydown={e => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
+      e.preventDefault();
       e.stopPropagation();
       onclose();
     }
@@ -482,11 +483,11 @@
                 bind:value={autoEqQuery}
               />
               <button type="submit" class="eq-chip" disabled={autoEqBusy || !autoEqQuery.trim()}>
-                {autoEqBusy ? '检索中…' : '搜索 AutoEQ'}
+                {t(autoEqBusy ? '检索中…' : '搜索 AutoEQ')}
               </button>
             </form>
             {#if autoEqMsg}
-              <p class="autoeq-inline-msg">{autoEqMsg}</p>
+              <p class="autoeq-inline-msg">{t(autoEqMsg)}</p>
             {/if}
             {#if autoEqResults.length}
               <ul class="autoeq-inline-results">
@@ -544,8 +545,8 @@
                   onclick={() => commitEq({ ...eq, balance: 0 })}
                 >
                   {eq.balance === 0
-                    ? '居中'
-                    : (eq.balance < 0 ? '左声道 ' : '右声道 ') + Math.round(Math.abs(eq.balance) * 100) + '%'}
+                    ? t('居中')
+                    : `${t(eq.balance < 0 ? '左声道' : '右声道')} ${Math.round(Math.abs(eq.balance) * 100)}%`}
                 </button>
               </div>
               <input

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { invoke, isTauri } from '@tauri-apps/api/core';
   import { BarChart3, Calendar, Clock, CloudDownload, ListPlus, Music2, Play, Sparkles, UserRound } from '@lucide/svelte';
-  import { periodStats, readStats, yearlyRecap, type Day } from './listening-stats';
+  import { periodStats, readStats, writeStats, yearlyRecap, type Day } from './listening-stats';
+  import { safeSetItem } from './storage-quota';
   import type { Translate } from '../i18n';
 
   type Card = { id: string; title: string; detail: string; cover: string };
@@ -62,11 +63,11 @@
         }
         day.starts += 1;
         day.seconds += 180;
-        const tid = item.videoId ? `song-${item.videoId}` : `lb-${item.title.toLowerCase()}-${item.artist.toLowerCase()}`;
+        const tid = (item.videoId ? `song-${item.videoId}` : `lb-${item.title.toLowerCase()}-${item.artist.toLowerCase()}`).slice(0, 80);
         const prev = day.tracks[tid];
         day.tracks[tid] = {
-          title: item.title.slice(0, 150),
-          artist: item.artist.slice(0, 120),
+          title: item.title.slice(0, 120),
+          artist: item.artist.slice(0, 80),
           count: (prev?.count ?? 0) + 1,
         };
         added += 1;
@@ -74,8 +75,12 @@
 
       if (added > 0) {
         const merged = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 366);
-        localStorage.setItem('next-listening-stats-v1', JSON.stringify(merged));
-        localStorage.setItem(seenKey, JSON.stringify([...seen].slice(-1000)));
+        const saved = writeStats(merged);
+        if (!saved.ok) {
+          syncMessage = '本地存储空间不足，无法保存云端播放记录。';
+          return;
+        }
+        safeSetItem(seenKey, JSON.stringify([...seen].slice(-1000)));
         statsRevision += 1;
         syncMessage = `已从 ListenBrainz 合并 ${added} 条云端播放记录到本机 Recap。`;
       } else {
@@ -141,7 +146,7 @@
   </header>
 
   {#if syncMessage}
-    <p class="recap-sync-msg" role="status">{syncMessage}</p>
+    <p class="recap-sync-msg" role="status">{t(syncMessage)}</p>
   {/if}
 
   <div class="recap-cards">
@@ -168,7 +173,7 @@
       <h3>{currentYear} {t('各月听歌时长分布')}</h3>
       <div class="month-bars">
         {#each recap.months as m (m.month)}
-          <div class="month-col" title={`${m.month} · ${formatDuration(m.seconds)} · ${m.starts} 次`}>
+          <div class="month-col" title={`${m.month} · ${formatDuration(m.seconds)} · ${t(`${m.starts} 次`)}`}>
             <div class="month-track">
               <div class="month-fill" style:height={`${Math.max(4, Math.round((m.seconds / maxMonthSec) * 100))}%`}></div>
             </div>
@@ -204,7 +209,7 @@
                 <strong>{song.title}</strong>
                 <small>{song.artist || t('未知艺人')}</small>
               </div>
-              <span class="rank-count">{song.count} 次</span>
+              <span class="rank-count">{t(`${song.count} 次`)}</span>
               {#if card.id}
                 <button class="icon" title={t('播放')} onclick={() => onplay(card)}><Play size={14} /></button>
               {/if}
@@ -226,7 +231,7 @@
               <div class="rank-info">
                 <strong>{artist}</strong>
               </div>
-              <span class="rank-count">{count} 次</span>
+              <span class="rank-count">{t(`${count} 次`)}</span>
             </li>
           {/each}
         </ol>

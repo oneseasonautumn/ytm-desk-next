@@ -2,20 +2,23 @@
   import { recommendationAllowed } from './recommendation';
   import Artwork from '../Artwork.svelte';
   import TrackJump from './TrackJump.svelte';
-  import CollectionActions from './CollectionActions.svelte';
+  import CollectionActions, { type OfflineBatchProgress } from './CollectionActions.svelte';
   import type { Cover } from '../artwork';
   import type { Translate } from '../i18n';
   import { prefetchSong } from './prefetch-song';
+  import { writeCollectionCache } from './storage-quota';
   import { contextTrigger, showCollectionContextMenu, showTrackContextMenu } from './context-menu';
-  import { invoke } from '@tauri-apps/api/core';
-  import { onMount } from 'svelte';
+  import { invoke, isTauri } from '@tauri-apps/api/core';
+  import { onMount, tick } from 'svelte';
   import {
     ArrowUp,
     AudioLines,
+    CheckCircle2,
     ChevronLeft,
     ChevronRight,
     CornerDownLeft,
     Disc3,
+    Download,
     Ellipsis,
     Heart,
     History,
@@ -28,6 +31,7 @@
     Radio,
     RefreshCw,
     Sparkles,
+    WifiOff,
     X,
   } from '@lucide/svelte';
 
@@ -36,16 +40,23 @@
     title: string;
     detail: string;
     cover: string;
+    localCover?: string;
     coverAlternatives?: string[];
     kind?: string;
     artistId?: string;
   };
   type Shelf = { title: string; items: Card[] };
   type Entry = { song: Card; last: number; count: number; year: number; annual: number };
+  type OfflineSnapshot = {
+    playlists?: Card[];
+    playlistTracks?: Record<string, Card[]>;
+    homeShelves?: Shelf[];
+  };
 
   let {
     history,
     favorites = [],
+    downloads = [],
     busy,
     downloading,
     current,
@@ -58,11 +69,19 @@
     onhistory,
     onopenartist,
     onnavchange,
+    onback,
+    isOffline = false,
+    isWeakNetwork = false,
+    downloadedIds,
+    batchProgress = null,
+    onCancelDownload,
+    onOpenOfflineLibrary,
     accountProfile = { name: '', avatar: '' },
     translate: t = (s: string) => s,
   }: {
     history: Entry[];
     favorites?: Card[];
+    downloads?: Card[];
     busy: boolean;
     downloading: boolean;
     onplay: (song: Card) => void;
@@ -75,11 +94,20 @@
     onhistory?: () => void;
     onopenartist?: (idOrName: string, isId?: boolean, videoId?: string) => void;
     onnavchange?: () => void;
+    onback?: () => void;
+    isOffline?: boolean;
+    isWeakNetwork?: boolean;
+    downloadedIds?: ReadonlySet<string>;
+    batchProgress?: OfflineBatchProgress | null;
+    onCancelDownload?: () => void;
+    onOpenOfflineLibrary?: () => void;
     accountProfile?: { name: string; avatar: string };
     translate?: Translate;
   } = $props();
 
   const favoriteIds = $derived(new Set(favorites.map(song => song.id)));
+  const dlIds = $derived(downloadedIds ?? new Set(downloads.map(song => song.id)));
+  let snapshotTracks = $state<Record<string, Card[]>>({});
 
   let library = $state<Card[]>([]),
     accountShelves = $state<Shelf[]>([]),
@@ -140,6 +168,10 @@
     activeMood = id;
     moodError = '';
     if (id === 'all' || moodResults[id]?.length) return;
+    if (isOffline) {
+      moodError = t('当前处于离线模式，无法加载在线心情推荐。');
+      return;
+    }
     const mood = moods.find(m => m.id === id);
     if (!mood) return;
     moodLoading = true;
@@ -509,6 +541,10 @@
 
   let accountRetryDone = false;
   async function refreshAccount() {
+    if (isOffline) {
+      homeStatus = '';
+      return;
+    }
     const id = ++requestId;
     refreshing = true;
     exhausted = false;
@@ -521,23 +557,29 @@
     try {
       const shelves = await invoke<Shelf[]>('account_home');
       if (id === requestId) {
-        accountShelves = shelves;
         if (shelves.length) {
+          accountShelves = shelves;
           preferAccount = true;
-          void supplements(id, shelves);
+          if (!isWeakNetwork) void supplements(id, shelves);
+          if (isTauri()) {
+            void invoke('save_offline_library_snapshot', { snapshot: { homeShelves: shelves.slice(0, 12) } }).catch(() => {});
+          }
           try {
             localStorage.setItem('account-home-enabled', '1');
           } catch {}
-        } else if (!accountRetryDone) {
+        } else if (!accountRetryDone && !accountShelves.length) {
           accountRetryDone = true;
           setTimeout(() => {
-            if (!accountShelves.length && !refreshing) void refreshAccount();
+            if (!accountShelves.length && !refreshing && !isOffline) void refreshAccount();
           }, 3000);
         }
-        homeStatus = shelves.length || !preferAccount ? '' : '账号推荐暂未加载。请检查应用内登录状态。';
+        homeStatus = shelves.length || accountShelves.length || !preferAccount ? '' : '账号推荐暂未加载。请检查应用内登录状态。';
       }
     } catch (e) {
-      if (id === requestId) homeStatus = String(e);
+      if (id === requestId) {
+        // Cache-first: keep existing cached shelves visible instead of blanking out on weak-network timeout
+        homeStatus = accountShelves.length ? '网络较弱，已继续显示缓存内容' : String(e);
+      }
     } finally {
       if (id === requestId) refreshing = false;
     }
@@ -718,8 +760,15 @@
         loading = false;
       }
     } finally {
-      queueMicrotask(() => { restoringNav = false; });
+      void tick().then(() => { restoringNav = false; });
     }
+  }
+  export function dismissTransientMenu(): boolean {
+    if (openMenuId) {
+      openMenuId = '';
+      return true;
+    }
+    return false;
   }
   $effect(() => {
     void mixesViewOpen;
@@ -835,9 +884,29 @@
     try {
       preferAccount = localStorage.getItem('account-home-enabled') === '1' || library.length > 0;
     } catch {}
-    void refreshAccount();
+    if (isTauri()) {
+      void invoke<OfflineSnapshot>('load_offline_library_snapshot')
+        .then(snap => {
+          if (snap?.playlistTracks && typeof snap.playlistTracks === 'object') {
+            snapshotTracks = snap.playlistTracks;
+          }
+          if (!library.length && Array.isArray(snap?.playlists) && snap.playlists.length) {
+            library = snap.playlists.map(c => ({
+              ...c,
+              kind: 'playlist',
+              id: c.id.startsWith('VL') ? c.id : 'VL' + c.id,
+            }));
+          }
+          if (!accountShelves.length && Array.isArray(snap?.homeShelves) && snap.homeShelves.length) {
+            accountShelves = snap.homeShelves;
+          }
+        })
+        .catch(() => {});
+    }
+    if (!isOffline) void refreshAccount();
     let live = true;
     async function load(explore: boolean) {
+      if (isOffline) return;
       try {
         const shelves = await invoke<Shelf[]>('browse_shelves', { explore });
         if (!live) return;
@@ -876,6 +945,7 @@
 
   const started = new Set<string>();
   async function fetchShelf(section: string[], key: string, artist: string) {
+    if (isOffline) return;
     const [id, , kind, term] = section;
     if (started.has(key)) return;
     started.add(key);
@@ -920,11 +990,15 @@
   }
 
   let detailFilter = $state('');
+  let detailOfflineOnly = $state(false);
   let loadingMoreDetail = $state(false);
   const filteredDetailTracks = $derived.by(() => {
     const q = detailFilter.trim().toLowerCase();
-    if (!q) return tracks;
-    return tracks.filter(s => s.title.toLowerCase().includes(q) || (s.detail || '').toLowerCase().includes(q));
+    return tracks.filter(s => {
+      if (detailOfflineOnly && !dlIds.has(s.id)) return false;
+      if (!q) return true;
+      return s.title.toLowerCase().includes(q) || (s.detail || '').toLowerCase().includes(q);
+    });
   });
 
   async function choose(c: Card) {
@@ -939,6 +1013,7 @@
     const t = ++token;
     detail = c;
     detailFilter = '';
+    detailOfflineOnly = false;
     loadingMoreDetail = false;
     tracks = [];
     collectionArt = null;
@@ -949,11 +1024,25 @@
       detail: song.detail || (c.kind === 'album' ? c.detail.split(' • ').slice(1).join(' • ') : ''),
     });
     try {
-      const cacheKey = 'browser-library-v3:' + c.id.replace(/^VL/, '');
-      const cached: Card[] = JSON.parse(localStorage.getItem(cacheKey) ?? '[]');
+      const bareId = c.id.replace(/^VL/, '');
+      const cacheKey = 'browser-library-v3:' + bareId;
+      let cached: Card[] = [];
+      try {
+        const parsed = JSON.parse(localStorage.getItem(cacheKey) ?? '[]');
+        if (Array.isArray(parsed)) cached = parsed;
+      } catch {}
+      if (!cached.length) {
+        const fromSnap = snapshotTracks[bareId] ?? snapshotTracks['VL' + bareId] ?? snapshotTracks[c.id];
+        if (Array.isArray(fromSnap) && fromSnap.length) cached = fromSnap;
+      }
       if (cached.length) {
         tracks = cached.map(formatSong);
         loading = false;
+      }
+      if (isOffline) {
+        if (!tracks.length) detailError = '当前处于离线模式，该歌单尚未缓存到本地。';
+        loading = false;
+        return;
       }
       let rows: Card[] = [];
       try {
@@ -999,19 +1088,22 @@
         rows = [];
       }
       if (t !== token) return;
-      if (!rows.length) {
+      if (!rows.length && !tracks.length) {
         const accountRows = await invoke<Card[]>('account_collection', { id: c.id });
         if (t !== token) return;
         rows = accountRows.map(formatSong);
-        tracks = rows;
+        if (rows.length) tracks = rows;
       }
       if (rows.length) {
-        try {
-          localStorage.setItem('browser-library-v3:' + c.id.replace(/^VL/, ''), JSON.stringify(rows));
-        } catch {}
+        const bareId = c.id.replace(/^VL/, '');
+        writeCollectionCache('browser-library-v3:' + bareId, rows);
+        snapshotTracks = { ...snapshotTracks, [bareId]: rows };
+        if (isTauri()) {
+          void invoke('save_offline_playlist_tracks', { playlistId: bareId, tracks: rows, collection: c }).catch(() => {});
+        }
       }
     } catch (e) {
-      if (t === token) detailError = String(e);
+      if (t === token && !tracks.length) detailError = String(e);
     } finally {
       if (t === token) { loading = false; loadingMoreDetail = false; }
     }
@@ -1167,12 +1259,7 @@
       .then(res => {
         if (res?.tracks?.length) {
           playlistSeedTracks = res.tracks.filter(t => isValidVideoId(t.id)).slice(0, 25);
-          try {
-            localStorage.setItem(
-              'browser-library:' + first.id.replace(/^VL/, ''),
-              JSON.stringify(res.tracks)
-            );
-          } catch {}
+          writeCollectionCache('browser-library:' + first.id.replace(/^VL/, ''), res.tracks);
         }
       })
       .catch(() => {});
@@ -1365,7 +1452,7 @@
           }}
         >
           <Pin size={13} />
-          <span>{isPinnedShortcut(c.id) ? '从捷径移除' : '固定到捷径'}</span>
+          <span>{t(isPinnedShortcut(c.id) ? '从捷径移除' : '固定到捷径')}</span>
         </button>
         {#if isSingleTrackCard(c) || c.kind === 'playlist' || c.kind === 'album'}
           <button role="menuitem" onclick={() => void queueCard(c, 'next')}>
@@ -1386,7 +1473,7 @@
             }}
           >
             <Heart size={13} />
-            <span>{favoriteIds.has(c.id) ? '取消喜欢' : '添加到喜欢的音乐'}</span>
+            <span>{t(favoriteIds.has(c.id) ? '取消喜欢' : '添加到喜欢的音乐')}</span>
           </button>
         {/if}
       </div>
@@ -1399,11 +1486,15 @@
     <button
       class="back"
       onclick={() => {
-        token++;
-        detail = null;
+        if (onback) {
+          onback();
+        } else {
+          token++;
+          detail = null;
+        }
       }}
     >
-      ‹ 返回首页
+      {t('‹ 返回首页')}
     </button>
     <header class="collection-heading">
       <span class="playlist-glow" aria-hidden="true"><Artwork item={collectionArt ?? detail} /></span>
@@ -1415,7 +1506,7 @@
         />
       </span>
       <div>
-        <small>{detail.kind === 'album' ? '专辑' : '歌单'}</small>
+        <small>{t(detail.kind === 'album' ? '专辑' : '歌单')}</small>
         <h1>{detail.title}</h1>
         {#if detail.detail && onopenartist}
           <button
@@ -1431,18 +1522,26 @@
     {#if loading}
       <p>{t('正在加载曲目…')}</p>
     {:else if detailError}
-      <p role="alert">{detailError} <button onclick={() => detail && choose(detail)}>{t('重试')}</button></p>
+      <p role="alert">{t(detailError)} <button onclick={() => detail && choose(detail)}>{t('重试')}</button></p>
     {:else if !tracks.length}
       <p>{t('此合辑暂无可用曲目。')}</p>
     {:else}
       <CollectionActions
         {busy}
         {downloading}
+        {batchProgress}
+        {onCancelDownload}
+        {isOffline}
+        translate={t}
+        offlineOnly={detailOfflineOnly}
+        onToggleOfflineOnly={() => { detailOfflineOnly = !detailOfflineOnly; }}
+        offlineCount={tracks.filter(tr => dlIds.has(tr.id)).length}
+        totalCount={tracks.length}
         play={() => onqueue(filteredDetailTracks, 'play')}
         shuffle={() => onqueue(filteredDetailTracks, 'play', undefined, true)}
         next={() => onqueue(filteredDetailTracks, 'next')}
         append={() => onqueue(filteredDetailTracks, 'append')}
-        download={() => ondownload(filteredDetailTracks)}
+        download={() => ondownload(tracks)}
       />
       <div style="display:flex;align-items:center;gap:10px;margin:8px 0 10px">
         <input
@@ -1452,16 +1551,20 @@
           style="flex:1;max-width:360px;font:inherit;font-size:13px;padding:7px 12px;background:var(--card);color:inherit;border:1px solid var(--border);border-radius:999px;outline:none"
         />
         <small style="font-size:12px;color:var(--muted);white-space:nowrap">
-          {detailFilter.trim() ? `${filteredDetailTracks.length} / ${tracks.length}` : `${tracks.length}`}{loadingMoreDetail ? ` · ${t('正在加载更多…')}` : ''}
+          {detailFilter.trim() || detailOfflineOnly ? `${filteredDetailTracks.length} / ${tracks.length}` : `${tracks.length}`}{loadingMoreDetail ? ` · ${t('正在加载更多…')}` : ''}
         </small>
       </div>
+      {#if !filteredDetailTracks.length && detailOfflineOnly}
+        <p>{t('此歌单中暂无已离线的歌曲。')}</p>
+      {:else}
       <ol>
         {#each filteredDetailTracks as song, i}
-          <li data-playing-row={song.id === current}>
-            <button use:prefetchSong={song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => onqueue(filteredDetailTracks, 'play', i)}>
+          {@const isDownloaded = dlIds.has(song.id)}
+          <li data-playing-row={song.id === current} class:offline-unavailable={isOffline && !isDownloaded}>
+            <button use:prefetchSong={isOffline || isWeakNetwork ? null : song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => onqueue(filteredDetailTracks, 'play', i)}>
               <small>{i + 1}</small>
               <span class="song-cover"><Artwork item={song} fallback={detail} /></span>
-              <strong>{song.title}</strong>
+              <strong class="detail-track-title">{song.title}{#if isDownloaded}<span class="offline-badge"><CheckCircle2 size={11} /> {t('已离线')}</span>{/if}</strong>
               {#if song.detail && onopenartist}
                 <span
                   class="artist-span-link"
@@ -1487,6 +1590,7 @@
           </li>
         {/each}
       </ol>
+      {/if}
     {/if}
   </div>
 {:else}
@@ -1577,6 +1681,46 @@
     </div>
 
     <!-- Mood Filter Chips Bar (sticky on scroll) -->
+    {#if isOffline}
+      <section class="offline-home-card" aria-label={t('离线模式')}>
+        <div class="offline-home-head">
+          <div class="offline-home-title">
+            <WifiOff size={18} />
+            <div>
+              <strong>{t('当前处于离线模式')}</strong>
+              <small>{t(`已为你展示 ${downloads.length} 首已下载歌曲、${library.length} 个缓存歌单与本机收藏`)}</small>
+            </div>
+          </div>
+          {#if onOpenOfflineLibrary}
+            <button class="pill-subtle" onclick={onOpenOfflineLibrary}>
+              <Download size={14} />
+              <span>{t('已下载曲库')} ({downloads.length})</span>
+            </button>
+          {/if}
+        </div>
+        {#if downloads.length}
+          <div class="offline-quick-grid">
+            {#each downloads.slice(0, 12) as song, idx (song.id)}
+              <button
+                class="offline-quick-item"
+                disabled={busy}
+                use:contextTrigger={() => coords => showTrackContextMenu(coords, song)}
+                onclick={() => onqueue(downloads, 'play', idx)}
+              >
+                <span class="offline-quick-art"><Artwork item={song} /></span>
+                <span class="offline-quick-meta">
+                  <strong>{song.title}</strong>
+                  <small>{song.detail}</small>
+                </span>
+                <span class="offline-badge"><CheckCircle2 size={11} /> {t('已离线')}</span>
+              </button>
+            {/each}
+          </div>
+        {:else}
+          <p class="offline-empty-hint">{t('暂无已下载歌曲。联网后可在任意歌单中点击「全部下载离线」。')}</p>
+        {/if}
+      </section>
+    {/if}
     <div class="mood-bar" class:stuck={scrolled} role="tablist" aria-label="心情与场景筛选">
       <button
         class="mood-grid-btn"
@@ -1661,7 +1805,7 @@
     {/if}
 
     {#if showGuest}<p class="status-note">{t('正在浏览游客推荐')}</p>{/if}
-    {#if homeStatus && !showGuest}<p class="status-note" role="status">{homeStatus}</p>{/if}
+    {#if homeStatus && !showGuest}<p class="status-note" role="status">{t(homeStatus)}</p>{/if}
 
     <!-- Mixed for You Full Grid View -->
     {#if mixesViewOpen}
@@ -1771,7 +1915,7 @@
       {@const moodList = (moodResults[activeMood] ?? []).filter(card => recommendationAllowed(card.detail, blocked))}
       <section class="expanded">
         <header>
-          <h2>{currentMoodLabel} · 精选推荐</h2>
+          <h2>{t(currentMoodLabel)} · {t('精选推荐')}</h2>
           <div class="controls">
             <button onclick={() => void selectMood('all')}>{t('返回全部推荐')}</button>
           </div>
@@ -1785,7 +1929,7 @@
             </div>
           </div>
         {:else if moodError}
-          <p role="alert">加载失败：{moodError}</p>
+          <p role="alert">{t('加载失败：')}{moodError}</p>
         {:else if !moodList.length}
           <p class="status-note">{t('暂未获取到该心情分类的推荐内容。')}</p>
         {:else}
@@ -1874,7 +2018,7 @@
                   <span class="sc-cover"><Artwork item={item} /></span>
                   <span class="sc-text">
                     <strong>{item.title}</strong>
-                    <small>{item.detail || (item.kind === 'playlist' ? '歌单' : '歌曲')}</small>
+                    <small>{item.detail || t(item.kind === 'playlist' ? '歌单' : '歌曲')}</small>
                   </span>
                 </button>
                 <button
@@ -1917,7 +2061,7 @@
                   >
                     <span class="pk-art"><Artwork item={cand} /></span>
                     <span class="pk-name">{cand.title}</span>
-                    <span class="pk-state">{active ? '已固定' : '+ 固定'}</span>
+                    <span class="pk-state">{t(active ? '已固定' : '+ 固定')}</span>
                   </button>
                 {/each}
               </div>
@@ -2046,7 +2190,7 @@
                   .slice(0, 2)
                   .map(s => s.detail.split(' • ')[0])
                   .filter(Boolean)
-                  .join('、') || '每日为你精选新声'}
+                  .join('、') || t('每日为你精选新声')}
               </small>
             </button>
 
@@ -2075,8 +2219,8 @@
                     <button
                       class="row-icon-btn"
                       class:liked
-                      title={liked ? '取消喜欢' : '喜欢'}
-                      aria-label={(liked ? '取消喜欢 ' : '喜欢 ') + track.title}
+                      title={t(liked ? '取消喜欢' : '喜欢')}
+                      aria-label={t(liked ? '取消喜欢' : '喜欢') + ' ' + track.title}
                       onclick={() => onfavorite(track)}
                     >
                       <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
@@ -2253,7 +2397,7 @@
           </section>
         {:else if errors[key] && id === 'mix'}
           <p role="alert">
-            推荐暂时无法加载。
+            {t('推荐暂时无法加载。')}
             <button
               class="retry"
               onclick={() => {
@@ -2261,7 +2405,7 @@
                 void fetchShelf(section, key, seed);
               }}
             >
-              重试
+              {t('重试')}
             </button>
           </p>
         {:else if section[2]}
@@ -3635,5 +3779,115 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .detail-track-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .offline-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+    flex: none;
+    line-height: 1.4;
+    max-width: none;
+  }
+  .offline-unavailable {
+    opacity: 0.45;
+    transition: opacity 0.15s ease;
+  }
+  .offline-unavailable:hover {
+    opacity: 0.7;
+  }
+  .offline-home-card {
+    margin: 4px 0 18px;
+    padding: 16px 18px;
+    border-radius: 16px;
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+    background: color-mix(in srgb, var(--accent) 6%, var(--card));
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .offline-home-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .offline-home-title {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    color: var(--accent);
+  }
+  .offline-home-title strong {
+    display: block;
+    color: var(--text);
+    font-size: 15px;
+  }
+  .offline-home-title small {
+    display: block;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .offline-quick-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 8px;
+  }
+  .offline-quick-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    text-align: left;
+    min-width: 0;
+  }
+  .offline-quick-item:hover:enabled {
+    background: var(--hover);
+  }
+  .offline-quick-art {
+    width: 40px;
+    height: 40px;
+    border-radius: 7px;
+    overflow: hidden;
+    flex: none;
+    background: var(--selected);
+  }
+  .offline-quick-meta {
+    flex: 1;
+    min-width: 0;
+  }
+  .offline-quick-meta strong,
+  .offline-quick-meta small {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .offline-quick-meta strong {
+    font-size: 13px;
+  }
+  .offline-quick-meta small {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .offline-empty-hint {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
   }
 </style>

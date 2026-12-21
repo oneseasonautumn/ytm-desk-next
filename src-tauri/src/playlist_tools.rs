@@ -218,16 +218,20 @@ fn fetch_spotify_pathfinder(
                 }
             }
         });
-        let mut resp = agent
+        let Ok(mut resp) = agent
             .post("https://api-partner.spotify.com/pathfinder/v1/query")
             .header("Authorization", &format!("Bearer {token}"))
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
             .send_json(&body)
-            .ok()?;
+        else {
+            break;
+        };
         if !resp.status().is_success() {
             break;
         }
-        let val: serde_json::Value = resp.body_mut().read_json().ok()?;
+        let Ok(val) = resp.body_mut().read_json::<serde_json::Value>() else {
+            break;
+        };
         let pl = &val["data"]["playlistV2"];
         if name.is_empty() {
             if let Some(n) = pl["name"].as_str() {

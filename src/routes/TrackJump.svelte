@@ -1,6 +1,8 @@
 <script lang="ts">
   import { Target } from '@lucide/svelte';
   import { onMount } from 'svelte';
+  import { readLocale, translate as rawTranslate } from '../i18n';
+  const t = (s: string) => rawTranslate(readLocale(), s);
   let {label='返回当前歌曲'}:{label?:string}=$props();
   let slot:HTMLElement;
   let target:HTMLElement|null=null;
@@ -27,5 +29,5 @@
 
 <div class="track-jump" bind:this={slot}>
   {#if hiddenTrack}<button class="pill" onclick={()=>target?.scrollIntoView({block:'center',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'})}>
-    <Target size={15}/> {label}</button>{/if}
+    <Target size={15}/> {t(label)}</button>{/if}
 </div>

@@ -36,6 +36,9 @@ pub fn spectrum_bands() -> Vec<f32> {
 
 #[tauri::command]
 pub fn spectrum_stop() {
+    if crate::keyboard_rgb::is_rhythm_active() {
+        return;
+    }
     LAST_POLL_MS.store(0, Ordering::Relaxed);
     if let Ok(mut guard) = store_bands().lock() {
         *guard = [0.0; BANDS];

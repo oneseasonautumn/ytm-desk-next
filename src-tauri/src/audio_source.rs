@@ -520,7 +520,9 @@ pub(super) fn direct_audio_stream(
         },
         move || pick_fast_alternate(alternate_agent, alternate_id, allow_opus, allow_hls),
     );
-    if allow_web_fallback { crate::stream_mode::observe(started.elapsed() > Duration::from_secs(2) || candidate.is_none()); }
+    if allow_web_fallback {
+        crate::stream_mode::record_sample(started.elapsed(), candidate.is_some());
+    }
     if let Some(mut candidate) = candidate {
         if let Some(quality) = candidate.quality {
             cache_quality(id, quality);

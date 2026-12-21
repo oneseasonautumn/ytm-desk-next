@@ -222,6 +222,32 @@ export function sortLyrics(rows: LyricVersion[], settings: LyricSettings, durati
 const creditPrefixRe = /^(?:作[词詞曲]|填[词詞]|谱曲|譜曲|[词詞曲歌唄唱]|[编編]曲|演唱|原唱|翻唱|歌手|主唱|和[声聲]|伴唱|制作人?|製作人?|[监監]制|混音|母[带帶]|[录錄]音|[统統][筹籌]|企[划劃]|出品|[发發]行|吉他|[贝貝]斯|鼓手?|弦[乐樂]|[钢鋼]琴|[词詞]曲|翻[译譯]|校[对對]|[时時][间間][轴軸]|LRC制作|歌[词詞]制作|OP|SP|Lyrics?(?:\s+by)?|Composed(?:\s+by)?|Arranged(?:\s+by)?|Written(?:\s+by)?|Produced(?:\s+by)?|Vocals?|Music|Lyricist|Composer|Arranger|Mix(?:ing)?|Master(?:ing)?)\s*[:：]/i;
 const interludeWordRe = /^(?:[间間]奏中?|前奏|尾奏|[纯純]音[乐樂](?:[，,\s]*[请請]欣[赏賞])?|此歌曲[为為][没沒]有填[词詞]的[纯純]音[乐樂].*|伴奏|音[乐樂]|music|instrumental|interlude|intro|outro|solo|guitar\s+solo|piano\s+solo|break)$/i;
 const hasAlphaNumOrCjkRe = /[\p{L}\p{N}]/u;
+const japaneseKanaRe = /[\u3040-\u30ff]/;
+const chinesePinyinToneRe = /[áǎàéěèíǐìóǒòúǔùǖǘǚǜ]/;
+
+export function isJapaneseLyrics(lines: readonly LyricLine[]): boolean {
+  return lines.some(l => japaneseKanaRe.test((l.text ?? '').normalize('NFKC')));
+}
+
+export function hasDirtyJapanesePinyin(lines: readonly LyricLine[]): boolean {
+  if (!isJapaneseLyrics(lines)) return false;
+  return lines.some(
+    l =>
+      chinesePinyinToneRe.test(l.romanization ?? '') ||
+      (l.romanizationWords?.some(w => chinesePinyinToneRe.test(w.text ?? '')) ?? false)
+  );
+}
+
+export function sanitizeJapaneseRomanization(lines: LyricLine[]): LyricLine[] {
+  if (!hasDirtyJapanesePinyin(lines)) return lines;
+  return lines.map(l => {
+    const dirtyRom = chinesePinyinToneRe.test(l.romanization ?? '');
+    const dirtyWords = l.romanizationWords?.some(w => chinesePinyinToneRe.test(w.text ?? '')) ?? false;
+    if (!dirtyRom && !dirtyWords) return l;
+    const { romanization: _r, romanizationWords: _rw, ...rest } = l;
+    return rest;
+  });
+}
 
 function normForMatch(s: string): string {
   return s.toLowerCase().replace(/[\s\-–—·•'’"`()（）【】[\].,!?，。！？/\\]+/g, '');
@@ -231,10 +257,16 @@ export const INTERLUDE_MARK = '♪ ♪ ♪';
 
 /**
  * Remove non-lyric LRC credit/metadata headers (e.g. "Title - Artist", "词：...", "曲：...")
- * and normalize instrumental/interlude placeholder lines (e.g. "间奏", "...", blank lines)
- * into a single clean music-note marker ("♪ ♪ ♪") without translation or romanization.
+ * and normalize instrumental/interlude placeholder lines (e.g. "间奏", "...", blank timed lines)
+ * plus silent intro/mid-song instrumental gaps into clean music-note markers ("♪ ♪ ♪")
+ * without translation or romanization.
  */
-export function cleanLyricLines(lines: LyricLine[], songTitle?: string, songArtist?: string): LyricLine[] {
+export function cleanLyricLines(
+  lines: LyricLine[],
+  songTitle?: string,
+  songArtist?: string,
+  synced = true,
+): LyricLine[] {
   if (!lines.length) return lines;
   const titleNorm = songTitle ? normForMatch(songTitle) : '';
   const artistNorm = songArtist ? normForMatch(songArtist) : '';
@@ -242,7 +274,8 @@ export function cleanLyricLines(lines: LyricLine[], songTitle?: string, songArti
   const out: LyricLine[] = [];
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
-    const raw = (line.text ?? '').trim();
+    const normalizedText = (line.text ?? '').normalize('NFKC');
+    const raw = normalizedText.trim();
 
     const stripped = raw
       .replace(/^[\s\[\]()【】（）<>《》♪♫♬🎵🎶~～\-–—·•.…*\/\\|]+/, '')
@@ -251,7 +284,7 @@ export function cleanLyricLines(lines: LyricLine[], songTitle?: string, songArti
 
     // 1. Interlude / instrumental / pure-symbol / blank timed line -> clean "♪ ♪ ♪" (deduped)
     if (!raw || !stripped || !hasAlphaNumOrCjkRe.test(stripped) || interludeWordRe.test(stripped)) {
-      if (out.length > 0 && out[out.length - 1].text !== INTERLUDE_MARK) {
+      if (synced && Number.isFinite(line.time) && out[out.length - 1]?.text !== INTERLUDE_MARK) {
         out.push({ time: line.time, text: INTERLUDE_MARK });
       }
       continue;
@@ -260,7 +293,7 @@ export function cleanLyricLines(lines: LyricLine[], songTitle?: string, songArti
     // 2. Explicit credit lines ("词：中村航", "曲：上松範康", "Lyrics by: ...", etc.) -> remove
     if (creditPrefixRe.test(stripped)) continue;
 
-    // 3. Leading "Title - Artist" / "Artist - Title" header line in first 3 lines (t < 20s) -> remove
+    // 3. Leading "Title - Artist" / "Artist - Title" header line in first 3 lines (t <= 20s) -> remove
     if (idx < 3 && (line.time <= 20 || !Number.isFinite(line.time))) {
       const lineNorm = normForMatch(stripped);
       if (titleNorm && artistNorm && lineNorm.includes(titleNorm) && lineNorm.includes(artistNorm) && lineNorm.length <= titleNorm.length + artistNorm.length + 12) {
@@ -271,15 +304,79 @@ export function cleanLyricLines(lines: LyricLine[], songTitle?: string, songArti
       }
     }
 
-    out.push(line);
+    const normalizedLine: LyricLine =
+      normalizedText !== line.text || line.words?.some(w => w.text.normalize('NFKC') !== w.text)
+        ? {
+            ...line,
+            text: normalizedText,
+            ...(line.words ? { words: line.words.map(w => ({ ...w, text: w.text.normalize('NFKC') })) } : {}),
+          }
+        : line;
+    out.push(normalizedLine);
+  }
+
+  let finalLines = out;
+
+  // 4. Synthesize "♪ ♪ ♪" for silent intro & mid-song gaps on synced lyrics
+  if (synced && out.length > 0) {
+    const synthesized: LyricLine[] = [];
+    const pushInterlude = (time: number) => {
+      if (synthesized[synthesized.length - 1]?.text !== INTERLUDE_MARK) {
+        synthesized.push({ time: Math.max(0, Math.round(time * 1000) / 1000), text: INTERLUDE_MARK });
+      }
+    };
+
+    const first = out[0];
+    if (first.text !== INTERLUDE_MARK && Number.isFinite(first.time) && first.time >= 8) {
+      pushInterlude(0);
+    }
+
+    for (let i = 0; i < out.length; i++) {
+      const cur = out[i];
+      if (cur.text === INTERLUDE_MARK) {
+        pushInterlude(cur.time);
+        continue;
+      }
+      synthesized.push(cur);
+
+      const next = out[i + 1];
+      if (
+        next &&
+        next.text !== INTERLUDE_MARK &&
+        Number.isFinite(cur.time) &&
+        Number.isFinite(next.time)
+      ) {
+        const lastWord = cur.words?.length ? cur.words[cur.words.length - 1] : undefined;
+        const rawWordEnd =
+          lastWord && Number.isFinite(lastWord.end) && lastWord.end > cur.time ? lastWord.end : null;
+        const explicitEnd =
+          rawWordEnd !== null && rawWordEnd < next.time - 0.05
+            ? rawWordEnd
+            : lastWord && Number.isFinite(lastWord.start) && lastWord.start >= cur.time
+              ? Math.min(next.time, lastWord.start + 2.0)
+              : null;
+        if (explicitEnd !== null) {
+          if (next.time - explicitEnd >= 7) {
+            pushInterlude(explicitEnd + 0.8);
+          }
+        } else {
+          const gap = next.time - cur.time;
+          if (gap >= 14) {
+            pushInterlude(cur.time + Math.min(6.5, gap * 0.35));
+          }
+        }
+      }
+    }
+    finalLines = synthesized;
   }
 
   // Drop trailing interlude marker if it sits at the very end
-  while (out.length > 1 && out[out.length - 1].text === INTERLUDE_MARK) {
-    out.pop();
+  while (finalLines.length > 1 && finalLines[finalLines.length - 1].text === INTERLUDE_MARK) {
+    finalLines.pop();
   }
 
-  return out.some(l => l.text !== INTERLUDE_MARK) ? out : lines;
+  const result = finalLines.some(l => l.text !== INTERLUDE_MARK) ? finalLines : lines;
+  return sanitizeJapaneseRomanization(result);
 }
 
 function load<T>(key: string): Record<string, T> {
@@ -287,14 +384,36 @@ function load<T>(key: string): Record<string, T> {
   catch { return {}; }
 }
 
-function save<T>(key: string, id: string, value: T, limit: number) {
+function save<T>(key: string, id: string, value: T, limit: number, maxBytes = 750_000) {
   try {
     const entries = Object.entries(load<T>(key)).filter(([track]) => track !== id);
-    localStorage.setItem(key, JSON.stringify(Object.fromEntries([[id, value], ...entries.slice(0, limit - 1)])));
+    const list: [string, T][] = [[id, value], ...entries.slice(0, limit - 1)];
+    let payload = JSON.stringify(Object.fromEntries(list));
+    while (payload.length > maxBytes && list.length > 1) {
+      list.pop();
+      payload = JSON.stringify(Object.fromEntries(list));
+    }
+    if (payload.length <= maxBytes) {
+      localStorage.setItem(key, payload);
+    }
   } catch { /* Keep the active track usable if the profile storage is full. */ }
 }
 
-export function cachedLyrics(id: string) { return load<Cached>(cacheKey)[id]; }
+export function cachedLyrics(id: string) {
+  const entry = load<Cached>(cacheKey)[id];
+  if (!entry || !Array.isArray(entry.rows)) return entry;
+  if (!entry.rows.some(row => hasDirtyJapanesePinyin(row.lines))) return entry;
+  return {
+    ...entry,
+    rows: entry.rows.map(row =>
+      hasDirtyJapanesePinyin(row.lines)
+        ? { ...row, lines: sanitizeJapaneseRomanization(row.lines) }
+        : row
+    ),
+    // Mark queried empty so freshLyrics treats dirty Japanese-Pinyin cache as stale for re-fetch
+    queried: [],
+  };
+}
 
 export function lyricsCacheStats() {
   const content = localStorage.getItem(cacheKey);
@@ -315,7 +434,7 @@ export function clearLyricsCache() {
 }
 
 function saveLyrics(id: string, rows: LyricVersion[], queried: string[]) {
-  if (rows.length && JSON.stringify(rows).length <= 480_000) save(cacheKey, id, { saved: Date.now(), rows, queried }, 150);
+  if (rows.length && JSON.stringify(rows).length <= 96_000) save(cacheKey, id, { saved: Date.now(), rows, queried }, 30, 750_000);
 }
 
 export function freshLyrics(entry: Cached | undefined, providers: string[]) {
@@ -323,6 +442,7 @@ export function freshLyrics(entry: Cached | undefined, providers: string[]) {
     entry &&
     Array.isArray(entry.rows) &&
     entry.rows.length > 0 &&
+    !entry.rows.some(row => hasDirtyJapanesePinyin(row.lines)) &&
     Date.now() - entry.saved < 7 * 86400_000 &&
     providers.every(provider => (entry.queried ?? []).includes(provider))
   );
@@ -333,8 +453,15 @@ export function mergeLyrics(batch: LyricVersion[], previous: LyricVersion[]) {
   return [...batch, ...previous.filter(row => !ids.has(row.id))];
 }
 
-export function fetchLyrics(song: {id: string; title: string; detail: string; cover: string}, duration: number | null, providers: string[], forceRefresh = false, progress?: Progress) {
-  const key = song.id + ':' + [...providers].sort().join(',');
+export function fetchLyrics(
+  song: {id: string; title: string; detail: string; cover: string},
+  duration: number | null,
+  providers: string[],
+  forceRefresh = false,
+  progress?: Progress,
+  offlineOnly = false,
+) {
+  const key = song.id + ':' + (offlineOnly ? 'offline:' : '') + [...providers].sort().join(',');
   const inflight = pending.get(key);
   if (inflight && (!forceRefresh || inflight.forced)) {
     if (progress) {
@@ -347,9 +474,9 @@ export function fetchLyrics(song: {id: string; title: string; detail: string; co
   const onProgress = new Channel<LyricVersion[]>();
   const job: Job = {
     rows: [], watchers: new Set(progress ? [progress] : []), forced: forceRefresh,
-    task: invoke<{versions: LyricVersion[]; cacheable: boolean}>('song_lyrics', {song, duration, providers, forceRefresh, onProgress})
+    task: invoke<{versions: LyricVersion[]; cacheable: boolean}>('song_lyrics', {song, duration, providers, forceRefresh, offlineOnly, onProgress})
       .then(({versions: rows, cacheable}) => {
-        if (cacheable && epoch === cacheEpoch && pending.get(key) === job) saveLyrics(song.id, rows, providers);
+        if (cacheable && !offlineOnly && epoch === cacheEpoch && pending.get(key) === job) saveLyrics(song.id, rows, providers);
         return rows;
       })
       .finally(() => {
@@ -366,7 +493,8 @@ export function fetchLyrics(song: {id: string; title: string; detail: string; co
   return job.task;
 }
 
-export function prefetchLyrics(song: Parameters<typeof fetchLyrics>[0], providers: string[]) {
+export function prefetchLyrics(song: Parameters<typeof fetchLyrics>[0], providers: string[], offline = false) {
+  if (offline) return;
   if (providers.length && !freshLyrics(cachedLyrics(song.id), providers)) void fetchLyrics(song, null, providers).catch(() => {});
 }
 

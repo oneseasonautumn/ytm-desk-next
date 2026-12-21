@@ -231,13 +231,13 @@
 
   function formatTitle(raw: string): string {
     const lower = raw.toLowerCase().trim();
-    if (lower === 'top songs' || lower === 'songs') return '热门歌曲';
-    if (lower === 'albums') return '专辑';
-    if (lower === 'singles & eps' || lower === 'singles') return '单曲与迷你专辑';
-    if (lower === 'videos') return '影片';
-    if (lower === 'live performances') return '现场表演';
-    if (lower === 'featured on') return '精选收录';
-    if (lower === 'fans might also like') return '粉丝可能也会喜欢';
+    if (lower === 'top songs' || lower === 'songs') return t('热门歌曲');
+    if (lower === 'albums') return t('专辑');
+    if (lower === 'singles & eps' || lower === 'singles') return t('单曲与迷你专辑');
+    if (lower === 'videos') return t('影片');
+    if (lower === 'live performances') return t('现场表演');
+    if (lower === 'featured on') return t('精选收录');
+    if (lower === 'fans might also like') return t('粉丝可能也会喜欢');
     return raw;
   }
 </script>
@@ -278,7 +278,7 @@
             <Radio size={16} /> {t('电台')}
           </button>
           <button class="hero-btn-glass" class:subscribed={isSubscribed} onclick={toggleSubscribe}>
-            {#if isSubscribed}<Check size={16} /> 已订阅{:else}+ 订阅{/if}
+            {#if isSubscribed}<Check size={16} /> {t('已订阅')}{:else}{t('+ 订阅')}{/if}
           </button>
           <div class="artist-more-wrap">
             <button class="hero-btn-circle" aria-label={t('更多歌手操作')} onclick={() => (moreMenuOpen = !moreMenuOpen)}>

@@ -664,12 +664,22 @@
     rafId = requestAnimationFrame(stepRender);
   }
 
+  function onWindowKeydown(e: KeyboardEvent) {
+    if (showSummary && e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
+      e.preventDefault();
+      e.stopPropagation();
+      showSummary = false;
+    }
+  }
+
   onMount(() => {
     void refreshMicDevices();
     rafId = requestAnimationFrame(stepRender);
+    window.addEventListener('keydown', onWindowKeydown, true);
   });
 
   onDestroy(() => {
+    window.removeEventListener('keydown', onWindowKeydown, true);
     if (rafId) cancelAnimationFrame(rafId);
     void stopMic();
   });

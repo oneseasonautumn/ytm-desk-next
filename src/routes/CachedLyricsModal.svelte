@@ -66,6 +66,18 @@
 
   onMount(() => {
     void loadList();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (confirmClear) {
+        confirmClear = false;
+        return;
+      }
+      onclose();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   });
 
   async function inspect(entry: CachedLyricEntry) {
@@ -126,7 +138,7 @@
   }
 
   function formatDate(ms: number): string {
-    if (!ms) return '本地已迁移';
+    if (!ms) return t('本地已迁移');
     try {
       return new Date(ms).toLocaleString();
     } catch {
@@ -144,7 +156,7 @@
         <Database size={18} />
         <div>
           <h2>{t('缓存歌词管理')}</h2>
-          <small>共 {entries.length} 首本地缓存歌词（优先于在线检索）</small>
+          <small>{t(`共 ${entries.length} 首本地缓存歌词（优先于在线检索）`)}</small>
         </div>
       </div>
       <div class="head-actions">
@@ -155,11 +167,11 @@
             disabled={clearingAll || !entries.length}
             onclick={() => (confirmClear = true)}
           >
-            清空全部
+            {t('清空全部')}
           </button>
         {:else}
           <button class="pill-btn danger" type="button" disabled={clearingAll} onclick={() => void clearAll()}>
-            确认清空
+            {t('确认清空')}
           </button>
           <button class="pill-btn" type="button" onclick={() => (confirmClear = false)}>{t('取消')}</button>
         {/if}
@@ -179,7 +191,7 @@
     </div>
 
     {#if message}
-      <p class="cached-msg" role="status">{message}</p>
+      <p class="cached-msg" role="status">{t(message)}</p>
     {/if}
 
     <div class="cached-body">
@@ -187,7 +199,7 @@
         {#if loading}
           <p class="empty-hint">{t('正在扫描本地歌词缓存…')}</p>
         {:else if !filtered.length}
-          <p class="empty-hint">{entries.length ? '没有匹配的缓存歌词。' : '暂无本地缓存歌词。'}</p>
+          <p class="empty-hint">{t(entries.length ? '没有匹配的缓存歌词。' : '暂无本地缓存歌词。')}</p>
         {:else}
           {#each filtered as entry (`${entry.storageType}:${entry.key}`)}
             {@const isSelected = selectedEntry?.key === entry.key && selectedEntry?.storageType === entry.storageType}
@@ -199,10 +211,10 @@
                     {entry.storageType === 'electron' ? 'Electron' : 'Next'}
                   </span>
                   <span class="badge sync">
-                    {entry.hasWordSynced ? '逐字/音节' : entry.hasSynced ? '逐行' : '文本'}
+                    {t(entry.hasWordSynced ? '逐字/音节' : entry.hasSynced ? '逐行' : '文本')}
                   </span>
                 </div>
-                <small>{entry.detail || entry.videoId} · {entry.versionsCount} 个版本 · {formatDate(entry.savedAtMs)}</small>
+                <small>{entry.detail || entry.videoId} · {t(`${entry.versionsCount} 个版本`)} · {formatDate(entry.savedAtMs)}</small>
                 {#if entry.sourceNames.length}
                   <small class="sources">{entry.sourceNames.join(' / ')}</small>
                 {/if}
@@ -211,7 +223,7 @@
                 class="icon del-btn"
                 type="button"
                 title={t('删除此缓存')}
-                aria-label={`删除 ${entry.title}`}
+                aria-label={`${t('删除')} ${entry.title}`}
                 disabled={busyKey === `${entry.storageType}:${entry.key}`}
                 onclick={() => void removeOne(entry)}
               >
@@ -232,7 +244,7 @@
         {:else}
           {#each previewVersions as v (v.id)}
             <div class="preview-ver">
-              <h4>{v.name} <small>({v.lines.length} 行)</small></h4>
+              <h4>{v.name} <small>({t(`${v.lines.length} 行`)})</small></h4>
               <div class="preview-lines">
                 {#each v.lines.slice(0, 60) as line}
                   <div class="pline">

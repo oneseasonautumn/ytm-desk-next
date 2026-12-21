@@ -88,9 +88,9 @@
     </div>
   {/each}
   {#if scanning}<p role="status">{t('正在扫描音乐目录…')}</p>{/if}
-  {#if message}<p role="alert">{message}</p>{/if}
+  {#if message}<p role="alert">{t(message)}</p>{/if}
   {#if response.limited}<p>{t('目录超出单次扫描范围，仅显示已扫描到的音乐。')}</p>{/if}
-  {#if !scanning && !response.tracks.length}<p>{roots.length ? '目录里没有找到可播放的音频。' : '添加目录后，可以按专辑浏览和播放现有音乐文件。'}</p>{/if}
+  {#if !scanning && !response.tracks.length}<p>{t(roots.length ? '目录里没有找到可播放的音频。' : '添加目录后，可以按专辑浏览和播放现有音乐文件。')}</p>{/if}
   {#if response.tracks.length}
     <div class="filters">
       <label><Search size={17}/><input type="search" aria-label={t('搜索本地音乐')} placeholder={t('搜索歌曲、艺人或专辑')} bind:value={query} oninput={() => visible = 100}/></label>
@@ -102,7 +102,7 @@
     <div class="actions">
       <button disabled={busy || scanning || !matching.length} onclick={() => enqueue(0)}>{t('播放全部')}</button>
       <button disabled={busy || scanning || !matching.length} onclick={() => enqueue(Math.floor(Math.random() * Math.min(matching.length, 2000)), true)}>{t('随机播放')}</button>
-      <small>{matching.length} 首{matching.length > 2000 ? ' · 单次队列最多 2,000 首' : ''}</small>
+      <small>{t(`${matching.length} 首`)}{matching.length > 2000 ? ` · ${t('单次队列最多 2,000 首')}` : ''}</small>
     </div>
     <ul>
       {#each matching.slice(0, visible) as track, index (track.path)}

@@ -178,7 +178,9 @@ int run(bool prepare) {
     for (const auto& [key, value] : std::initializer_list<std::pair<const char*, const char*>>{
         {"config","no"}, {"load-scripts","no"}, {"ytdl","no"}, {"terminal","no"},
         {"input-default-bindings","no"}, {"vid","no"}, {"idle","yes"},
-        {"tls-verify","yes"}, {"network-timeout","6"}, {"ao","wasapi"}}) {
+        {"tls-verify","yes"}, {"network-timeout","12"},
+        {"stream-lavf-o","reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"},
+        {"ao","wasapi"}}) {
         const auto result = mpv.option(mpv.handle, key, value);
         if (result < 0) return fail("mpv-option", result);
     }
@@ -187,6 +189,8 @@ int run(bool prepare) {
         mpv.option(mpv.handle, "pause", "yes");
         mpv.option(mpv.handle, "cache-secs", "8");
         mpv.option(mpv.handle, "demuxer-max-bytes", "2MiB");
+    } else {
+        mpv.option(mpv.handle, "cache-secs", "30");
     }
     if (start) mpv.option(mpv.handle, "start", std::to_string(start / 1000.0).c_str());
     if (const auto result = mpv.initialize(mpv.handle); result < 0) return fail("mpv-init", result);

@@ -685,14 +685,45 @@ fn apply_netease(
 
 // --- Google & Unison Free Fallbacks ---
 
-fn google_translate_line(agent: &ureq::Agent, text: &str, tl: &str) -> Result<String, String> {
+const KANGXI_TO_CJK: [char; 214] = [
+    '一','丨','丶','丿','乙','亅','二','亠','人','儿','入','八','冂','冖','冫','几','凵','刀','力','勹',
+    '匕','匚','匸','十','卜','卩','厂','厶','又','口','囗','土','士','夂','夊','夕','大','女','子','宀',
+    '寸','小','尢','尸','屮','山','巛','工','己','巾','干','幺','广','廴','廾','弋','弓','彐','彡','彳',
+    '心','戈','戶','手','支','攴','文','斗','斤','方','无','日','曰','月','木','欠','止','歹','殳','毋',
+    '比','毛','氏','气','水','火','爪','父','爻','爿','片','牙','牛','犬','玄','玉','瓜','瓦','甘','生',
+    '用','田','疋','疒','癶','白','皮','皿','目','矛','矢','石','示','禸','禾','穴','立','竹','米','糸',
+    '缶','网','羊','羽','老','而','耒','耳','聿','肉','臣','自','至','臼','舌','舛','舟','艮','色','艸',
+    '虍','虫','血','行','衣','襾','見','角','言','谷','豆','豕','豸','貝','赤','走','足','身','車','辛',
+    '辰','辵','邑','酉','釆','里','金','長','門','阜','隶','隹','雨','靑','非','面','革','韋','韭','音',
+    '頁','風','飛','食','首','香','馬','骨','高','髟','鬥','鬯','鬲','鬼','魚','鳥','鹵','鹿','麥','麻',
+    '黃','黍','黑','黹','黽','鼎','鼓','鼠','鼻','齊','齒','龍','龜','龠',
+];
+
+pub(crate) fn normalize_kangxi_radicals(text: &str) -> String {
+    if !text.chars().any(|c| ('\u{2f00}'..='\u{2fd5}').contains(&c)) {
+        return text.to_owned();
+    }
+    text.chars()
+        .map(|c| {
+            if ('\u{2f00}'..='\u{2fd5}').contains(&c) {
+                KANGXI_TO_CJK[(c as u32 - 0x2f00) as usize]
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn google_translate_line(agent: &ureq::Agent, text: &str, tl: &str, song_lang: &str) -> Result<String, String> {
+    let normalized = normalize_kangxi_radicals(text);
+    let sl = if song_lang != "auto" { song_lang } else { "auto" };
     let mut url = url::Url::parse("https://translate.googleapis.com/translate_a/single").unwrap();
     url.query_pairs_mut()
         .append_pair("client", "gtx")
-        .append_pair("sl", "auto")
+        .append_pair("sl", sl)
         .append_pair("tl", tl)
         .append_pair("dt", "t")
-        .append_pair("q", text);
+        .append_pair("q", &normalized);
     let mut resp = agent.get(url.as_str()).call().map_err(|e| e.to_string())?;
     let val: Value = resp.body_mut().with_config().limit(256_000).read_json().map_err(|e| e.to_string())?;
     let segs = val[0].as_array().ok_or("无效响应")?;
@@ -705,7 +736,7 @@ fn google_translate_line(agent: &ureq::Agent, text: &str, tl: &str) -> Result<St
         .to_owned())
 }
 
-fn has_kana(text: &str) -> bool {
+pub(crate) fn has_kana(text: &str) -> bool {
     text.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c))
 }
 
@@ -714,14 +745,18 @@ fn has_hangul(text: &str) -> bool {
 }
 
 fn has_han(text: &str) -> bool {
-    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c))
+    text.chars().any(|c| {
+        ('\u{4e00}'..='\u{9fff}').contains(&c)
+            || ('\u{3400}'..='\u{4dbf}').contains(&c)
+            || ('\u{2f00}'..='\u{2fd5}').contains(&c)
+    })
 }
 
 fn has_cjk_script(text: &str) -> bool {
     has_kana(text) || has_hangul(text) || has_han(text)
 }
 
-fn has_pinyin_tone_marks(text: &str) -> bool {
+pub(crate) fn has_pinyin_tone_marks(text: &str) -> bool {
     // Only Chinese-specific tone diacritics & ü; allow Japanese Hepburn macrons (ā ē ī ō ū).
     text.chars().any(|c| matches!(
         c,
@@ -813,8 +848,8 @@ fn is_good_romanization_for_lang(val: &str, original: &str, song_lang: &str) -> 
     true
 }
 
-fn google_romanize_line(agent: &ureq::Agent, text: &str, song_lang: &str) -> Result<String, String> {
-    let sl = if song_lang != "auto" {
+fn resolve_line_romaji_lang<'a>(text: &str, song_lang: &'a str) -> &'a str {
+    if song_lang != "auto" {
         song_lang
     } else if has_kana(text) {
         "ja"
@@ -824,11 +859,16 @@ fn google_romanize_line(agent: &ureq::Agent, text: &str, song_lang: &str) -> Res
         "zh-CN"
     } else {
         "auto"
-    };
+    }
+}
+
+fn google_romanize_line(agent: &ureq::Agent, text: &str, song_lang: &str) -> Result<String, String> {
+    let normalized = normalize_kangxi_radicals(text);
+    let sl = resolve_line_romaji_lang(&normalized, song_lang);
     let prepared = if sl == "ja" {
-        normalize_ja_furigana(text)
+        normalize_ja_furigana(&normalized)
     } else {
-        text.to_owned()
+        normalized
     };
     let mut url = url::Url::parse("https://translate.googleapis.com/translate_a/single").unwrap();
     url.query_pairs_mut()
@@ -882,6 +922,15 @@ pub async fn enrich_lyrics(
     tauri::async_runtime::spawn_blocking(move || {
         let _ = perform_electron_migration(&app, false);
         let mut lines = lines;
+        let song_lang = detect_song_romaji_lang(&lines, &cfg.romanization_mode);
+        if matches!(song_lang, "ja" | "ko") {
+            for line in &mut lines {
+                if has_pinyin_tone_marks(&line.romanization) {
+                    line.romanization.clear();
+                    line.romanization_words.clear();
+                }
+            }
+        }
         if !ver_key.is_empty() && !video_id.is_empty() {
             if let Some(cached) = load_disk_enriched(
                 &app,
@@ -899,14 +948,18 @@ pub async fn enrich_lyrics(
                 {
                     let missing_r = romanization
                         && cached.iter().any(|l| {
-                            needs_romanization(&l.text) && !is_good_romanization(&l.romanization, &l.text)
+                            needs_romanization(&l.text)
+                                && !is_good_romanization_for_lang(&l.romanization, &l.text, song_lang)
                         });
                     let missing_t = translation
                         && cached.iter().any(|l| !l.text.trim().is_empty() && l.translation.trim().is_empty());
                     // Carry text across corrections but never restore the previous source's timestamps.
                     for (line, saved) in lines.iter_mut().zip(cached) {
                         if translation && line.translation.is_empty() { line.translation = saved.translation; }
-                        if romanization && line.romanization.is_empty() {
+                        if romanization
+                            && line.romanization.is_empty()
+                            && is_good_romanization_for_lang(&saved.romanization, &line.text, song_lang)
+                        {
                             line.romanization = saved.romanization;
                             if line.time == saved.time { line.romanization_words = saved.romanization_words; }
                         }
@@ -924,7 +977,6 @@ pub async fn enrich_lyrics(
         }
 
         let agent = http_agent(12);
-        let song_lang = detect_song_romaji_lang(&lines, &cfg.romanization_mode);
         let mut out = lines;
         let mut sources = Vec::new();
         let mut errors = Vec::new();
@@ -937,8 +989,8 @@ pub async fn enrich_lyrics(
                         line.translation = row.translation.clone();
                     }
                     if romanization
-                        && !is_good_romanization(&line.romanization, &line.text)
-                        && is_good_romanization(&row.romanization, &line.text)
+                        && !is_good_romanization_for_lang(&line.romanization, &line.text, song_lang)
+                        && is_good_romanization_for_lang(&row.romanization, &line.text, song_lang)
                     {
                         line.romanization = row.romanization.clone();
                     }
@@ -982,7 +1034,7 @@ pub async fn enrich_lyrics(
             let need_t = translation && l.translation.trim().is_empty() && !l.text.trim().is_empty();
             let need_r = romanization
                 && needs_romanization(&l.text)
-                && !is_good_romanization(&l.romanization, &l.text);
+                && !is_good_romanization_for_lang(&l.romanization, &l.text, song_lang);
             if need_t || need_r {
                 let entry = needs_map.entry(l.text.clone()).or_insert_with(|| {
                     unique.push(l.text.clone());
@@ -998,9 +1050,16 @@ pub async fn enrich_lyrics(
 
             if cfg.provider == "ai" {
                 for chunk in unique.chunks(16) {
-                    match ai_request(&agent, &cfg, key.as_deref(), chunk, &title, &artist, translation, romanization) {
+                    let normalized_chunk: Vec<String> = chunk
+                        .iter()
+                        .map(|t| normalize_kangxi_radicals(t))
+                        .collect();
+                    match ai_request(&agent, &cfg, key.as_deref(), &normalized_chunk, &title, &artist, translation, romanization) {
                         Ok(rows) => {
-                            for (text, row) in chunk.iter().zip(rows) {
+                            for (text, mut row) in chunk.iter().zip(rows) {
+                                if !is_good_romanization_for_lang(&row.romanization, text, song_lang) {
+                                    row.romanization.clear();
+                                }
                                 resolved.insert(text.clone(), row);
                             }
                             if !sources.iter().any(|s| s == "AI API") {
@@ -1028,7 +1087,8 @@ pub async fn enrich_lyrics(
                         let need = &needs_map[*t];
                         let row = resolved.get(*t);
                         let t_ok = !need.need_t || row.is_some_and(|r| r.translation_done && !r.translation.is_empty());
-                        let r_ok = !need.need_r || row.is_some_and(|r| is_good_romanization(&r.romanization, t));
+                        let r_ok = !need.need_r
+                            || row.is_some_and(|r| is_good_romanization_for_lang(&r.romanization, t, song_lang));
                         !(t_ok && r_ok)
                     })
                     .cloned()
@@ -1038,11 +1098,15 @@ pub async fn enrich_lyrics(
                     let mut done_unison = 0usize;
                     let total_unison = unison_pending.len();
                     for chunk in unison_pending.chunks(8) {
+                        let normalized_chunk: Vec<String> = chunk
+                            .iter()
+                            .map(|t| normalize_kangxi_radicals(t))
+                            .collect();
                         if let Ok(mut resp) = agent
                             .post("https://unison.boidu.dev/translate")
                             .header("Content-Type", "application/json")
                             .send_json(json!({
-                                "lines": chunk,
+                                "lines": normalized_chunk,
                                 "to": cfg.language,
                                 "videoId": video_id
                             }))
@@ -1089,7 +1153,8 @@ pub async fn enrich_lyrics(
                         let need = &needs_map[t];
                         let row = resolved.get(t);
                         let miss_t = need.need_t && !row.is_some_and(|r| r.translation_done && !r.translation.trim().is_empty());
-                        let miss_r = need.need_r && !row.is_some_and(|r| is_good_romanization(&r.romanization, t));
+                        let miss_r = need.need_r
+                            && !row.is_some_and(|r| is_good_romanization_for_lang(&r.romanization, t, song_lang));
                         (miss_t || miss_r).then(|| (t.clone(), miss_t, miss_r))
                     })
                     .collect();
@@ -1118,7 +1183,7 @@ pub async fn enrich_lyrics(
                                             break;
                                         };
                                         let tr = if want_t {
-                                            google_translate_line(&w_agent, &text, &lang_code).ok().filter(|line| !line.trim().is_empty())
+                                            google_translate_line(&w_agent, &text, &lang_code, song_lang).ok().filter(|line| !line.trim().is_empty())
                                         } else {
                                             None
                                         };
@@ -1179,7 +1244,10 @@ pub async fn enrich_lyrics(
 
         let missing_r_count = if romanization {
             out.iter()
-                .filter(|l| needs_romanization(&l.text) && !is_good_romanization(&l.romanization, &l.text))
+                .filter(|l| {
+                    needs_romanization(&l.text)
+                        && !is_good_romanization_for_lang(&l.romanization, &l.text, song_lang)
+                })
                 .count()
         } else {
             0
@@ -1973,5 +2041,44 @@ mod tests {
         assert_eq!(clean_title("Summertime (Official Video)"), "Summertime");
         assert!(similarity("Summertime", "summertime") > 0.99);
         assert!(similarity("Night Dancer", "Completely Different") < 0.2);
+    }
+
+    #[test]
+    fn normalizes_kangxi_radicals_to_standard_cjk() {
+        assert_eq!(normalize_kangxi_radicals("⼆⼈だけの空"), "二人だけの空");
+        assert_eq!(normalize_kangxi_radicals("僕の⼿を掴んで"), "僕の手を掴んで");
+        assert_eq!(normalize_kangxi_radicals("⼀⾔⽇⽬⼼⾒"), "一言日目心見");
+        assert_eq!(normalize_kangxi_radicals("普通の歌詞"), "普通の歌詞");
+    }
+
+    #[test]
+    fn locks_japanese_song_romanization_and_rejects_pinyin() {
+        let mk = |text: &str| Lyric {
+            time: 0.0,
+            text: text.into(),
+            translation: String::new(),
+            romanization: String::new(),
+            words: Vec::new(),
+            romanization_words: Vec::new(),
+            voice: String::new(),
+            background: false,
+        };
+        let song_lines = vec![
+            mk("沈むように溶けてゆくように"),
+            mk("犬"),
+            mk("約束"),
+            mk("端程山"),
+        ];
+        let lang = detect_song_romaji_lang(&song_lines, "auto");
+        assert_eq!(lang, "ja");
+        for line in &song_lines {
+            assert_eq!(resolve_line_romaji_lang(&line.text, lang), "ja");
+        }
+        // Reject Chinese Pinyin tone marks on Japanese song, accept Japanese romaji & Hepburn macrons
+        assert!(!is_good_romanization_for_lang("quǎn", "犬", "ja"));
+        assert!(!is_good_romanization_for_lang("yuē shù", "約束", "ja"));
+        assert!(is_good_romanization_for_lang("inu", "犬", "ja"));
+        assert!(is_good_romanization_for_lang("yakusoku", "約束", "ja"));
+        assert!(is_good_romanization_for_lang("yōso", "要素", "ja"));
     }
 }

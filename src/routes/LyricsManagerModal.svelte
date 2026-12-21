@@ -253,7 +253,8 @@
 
 <svelte:window
   onkeydown={e => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
+      e.preventDefault();
       e.stopPropagation();
       onclose();
     }
@@ -309,7 +310,7 @@
             <ExternalLink size={12} />
           </button>
         </div>
-        {#if authStatus}<p class="lm-note">{authStatus}</p>{/if}
+        {#if authStatus}<p class="lm-note">{t(authStatus)}</p>{/if}
 
         <form
           class="lm-search-row"
@@ -338,7 +339,7 @@
           </button>
         </form>
 
-        {#if searchError}<p class="lm-note">{searchError}</p>{/if}
+        {#if searchError}<p class="lm-note">{t(searchError)}</p>{/if}
 
         {#if results.length}
           <ul class="lm-results">
@@ -404,17 +405,17 @@
             disabled={neteaseBusy || !/^[\w-]{11}$/.test(song.id)}
             onclick={() => void saveNetease(true)}
           >
-            取消关联
+            {t('取消关联')}
           </button>
         </div>
-        {#if neteaseStatus}<p class="lm-note">{neteaseStatus}</p>{/if}
+        {#if neteaseStatus}<p class="lm-note">{t(neteaseStatus)}</p>{/if}
       </section>
 
       <!-- Track Available Sources (Unison Variants / Better Lyrics / LRCLIB / YouTube) -->
       {#if /^[\w-]{11}$/.test(song.id)}
         <section class="lm-sec">
           <div class="lm-sec-head">
-            <h3>查看本曲可用来源{savedSourceKey ? `（已锁定：${savedSourceKey}）` : ''}</h3>
+            <h3>{t('查看本曲可用来源')}{savedSourceKey ? t(`（已锁定：${savedSourceKey}）`) : ''}</h3>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               {#if savedSourceKey}
                 <button
@@ -432,13 +433,13 @@
                 onclick={() => void inspectSources()}
               >
                 <Search size={13} />
-                <span>{sourcesLoading ? '探测中…' : sourcesReport ? '重新探测来源' : '查看本曲可用来源'}</span>
+                <span>{t(sourcesLoading ? '探测中…' : sourcesReport ? '重新探测来源' : '查看本曲可用来源')}</span>
               </button>
             </div>
           </div>
           <p class="lm-hint">{t('实时探测 Unison Variants (#ID)、Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics)、LRCLIB 与 YouTube 原生原词，按曲目永久锁定所选来源。')}</p>
 
-          {#if sourcesError}<p class="lm-note">{sourcesError}</p>{/if}
+          {#if sourcesError}<p class="lm-note">{t(sourcesError)}</p>{/if}
 
           {#if sourcesReport}
             {#if sourcesReport.errors.length}
@@ -468,7 +469,7 @@
                         {:else}
                           <span class="cand-badge">{t('纯文本')}</span>
                         {/if}
-                        {#if src.lines != null}<small>{src.lines} 行</small>{/if}
+                        {#if src.lines != null}<small>{t(`${src.lines} 行`)}</small>{/if}
                       </div>
                       <small>{src.key}</small>
                     </div>

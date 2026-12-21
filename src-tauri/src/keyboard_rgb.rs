@@ -183,6 +183,10 @@ pub fn keyboard_rgb_rhythm_config(
     rhythm::configure(enabled, (vr, vg, vb), st, prov, orgb);
 }
 
+pub fn is_rhythm_active() -> bool {
+    rhythm::is_active()
+}
+
 fn probe_all_sync(provider: &str, openrgb_addr: &str) -> KeyboardRgbStatus {
     let mut backends = Vec::new();
     let want = |id: &str| provider == "auto" || provider == id;
@@ -371,6 +375,14 @@ mod rhythm {
         }
     }
 
+    pub fn is_active() -> bool {
+        state_lock()
+            .lock()
+            .map(|st| st.enabled)
+            .unwrap_or(false)
+            && THREAD_RUNNING.load(Ordering::SeqCst)
+    }
+
     pub fn configure(
         enabled: bool,
         base_rgb: (u8, u8, u8),
@@ -378,14 +390,16 @@ mod rhythm {
         provider: String,
         openrgb_addr: String,
     ) {
-        if let Ok(mut st) = state_lock().lock() {
+        let should_spawn = {
+            let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
             st.enabled = enabled;
             st.base_rgb = base_rgb;
             st.style = style;
             st.provider = provider;
             st.openrgb_addr = openrgb_addr;
-        }
-        if enabled && !THREAD_RUNNING.swap(true, Ordering::SeqCst) {
+            enabled && !THREAD_RUNNING.swap(true, Ordering::SeqCst)
+        };
+        if should_spawn {
             std::thread::spawn(rhythm_loop);
         }
     }
@@ -423,13 +437,20 @@ mod rhythm {
         let mut frame_idx = 0u64;
 
         loop {
-            let cfg = match state_lock().lock() {
-                Ok(g) => g.clone(),
-                Err(_) => break,
+            let cfg = {
+                let g = match state_lock().lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        THREAD_RUNNING.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                };
+                if !g.enabled {
+                    THREAD_RUNNING.store(false, Ordering::SeqCst);
+                    break;
+                }
+                g.clone()
             };
-            if !cfg.enabled {
-                break;
-            }
 
             let t0 = Instant::now();
             let bands = crate::spectrum::spectrum_bands();
@@ -556,8 +577,6 @@ mod rhythm {
                 std::thread::sleep(target - elapsed);
             }
         }
-
-        THREAD_RUNNING.store(false, Ordering::SeqCst);
     }
 }
 
@@ -654,21 +673,24 @@ mod openrgb {
             Self { buf, pos: 0 }
         }
         fn read_u16(&mut self) -> Option<u16> {
-            let s = self.buf.get(self.pos..self.pos + 2)?;
-            self.pos += 2;
+            let end = self.pos.checked_add(2)?;
+            let s = self.buf.get(self.pos..end)?;
+            self.pos = end;
             Some(u16::from_le_bytes([s[0], s[1]]))
         }
         fn read_u32(&mut self) -> Option<u32> {
-            let s = self.buf.get(self.pos..self.pos + 4)?;
-            self.pos += 4;
+            let end = self.pos.checked_add(4)?;
+            let s = self.buf.get(self.pos..end)?;
+            self.pos = end;
             Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         }
         fn read_i32(&mut self) -> Option<i32> {
             self.read_u32().map(|v| v as i32)
         }
         fn skip(&mut self, n: usize) -> Option<()> {
-            if self.pos + n <= self.buf.len() {
-                self.pos += n;
+            let end = self.pos.checked_add(n)?;
+            if end <= self.buf.len() {
+                self.pos = end;
                 Some(())
             } else {
                 None
@@ -676,8 +698,9 @@ mod openrgb {
         }
         fn read_str(&mut self) -> Option<String> {
             let len = self.read_u16()? as usize;
-            let bytes = self.buf.get(self.pos..self.pos + len)?;
-            self.pos += len;
+            let end = self.pos.checked_add(len)?;
+            let bytes = self.buf.get(self.pos..end)?;
+            self.pos = end;
             let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
             Some(String::from_utf8_lossy(trimmed).to_string())
         }

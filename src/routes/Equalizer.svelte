@@ -243,7 +243,7 @@
         <div class="eq-title-row">
           <h4 class="eq-title">{t('10 频段专业均衡器')}</h4>
           <span class="eq-state-chip" class:chip-on={profile.enabled}>
-            {profile.enabled ? '已启用' : '已旁通'}
+            {t(profile.enabled ? '已启用' : '已旁通')}
           </span>
         </div>
         <p class="eq-subtitle">{t('31 Hz - 16 kHz 频段精细微调，支持实时频谱曲线')}</p>
@@ -265,12 +265,12 @@
         class="eq-power-btn"
         class:power-on={profile.enabled}
         onclick={() => commit({ ...profile, enabled: !profile.enabled })}
-        title={profile.enabled ? '点击旁通均衡器' : '点击启用均衡器'}
+        title={t(profile.enabled ? '点击旁通均衡器' : '点击启用均衡器')}
       >
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4">
           <path d="M12 2v10M18.36 6.64A9 9 0 1 1 5.63 6.64" stroke-linecap="round" />
         </svg>
-        <span>{profile.enabled ? '开' : '关'}</span>
+        <span>{t(profile.enabled ? '开' : '关')}</span>
       </button>
     </div>
   </div>
@@ -323,8 +323,8 @@
           ondblclick={() => commit({ ...profile, balance: 0 })}
         >
           {profile.balance === 0
-            ? '居中'
-            : (profile.balance < 0 ? '左 ' : '右 ') + Math.round(100 * Math.abs(profile.balance)) + '%'}
+            ? t('居中')
+            : `${t(profile.balance < 0 ? '左' : '右')} ${Math.round(100 * Math.abs(profile.balance))}%`}
         </button>
       </div>
       <input
@@ -334,7 +334,7 @@
         step="0.02"
         value={profile.balance}
         class="eq-h-slider"
-        aria-label="立体声平衡"
+        aria-label={t('立体声平衡')}
         oninput={e => commit({ ...profile, balance: e.currentTarget.valueAsNumber })}
         ondblclick={() => commit({ ...profile, balance: 0 })}
       />
@@ -429,7 +429,7 @@
         bind:value={autoEqQuery}
       />
       <button type="submit" class="preset-pill" disabled={autoEqBusy || !autoEqQuery.trim()}>
-        {autoEqBusy ? '检索中…' : '搜索 AutoEQ'}
+        {t(autoEqBusy ? '检索中…' : '搜索 AutoEQ')}
       </button>
     </form>
     {#if autoEqResults.length}
@@ -460,7 +460,7 @@
         </button>
       {/each}
       <button type="button" class="slot-action-btn" onclick={saveSlot} title={t('保存当前设置到该槽位')}>
-        保存
+        {t('保存')}
       </button>
     </div>
   </div>
@@ -509,7 +509,7 @@
 
   {#if message}
     <div class="eq-toast" role="status">
-      <span>{message}</span>
+      <span>{t(message)}</span>
     </div>
   {/if}
 </div>

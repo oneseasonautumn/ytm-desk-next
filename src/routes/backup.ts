@@ -1,3 +1,5 @@
+import { safeSetItem } from './storage-quota';
+
 export type CsvTrackQuery = {
   title: string;
   artist: string;
@@ -51,8 +53,7 @@ export function importBackupJson(raw: string): number {
   let restored = 0;
   for (const [key, val] of Object.entries(parsed.data)) {
     if (typeof val === 'string' && key.length <= 200) {
-      localStorage.setItem(key, val);
-      restored++;
+      if (safeSetItem(key, val)) restored++;
     }
   }
   return restored;

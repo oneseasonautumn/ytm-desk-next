@@ -20,6 +20,7 @@ mod logger;
 mod mobile_login;
 mod native_audio;
 mod now_widget;
+mod offline;
 mod overlay;
 mod phone;
 mod playback;
@@ -107,6 +108,7 @@ pub fn run() {
         .manage(discord::Presence::spawn())
         .manage(phone::Phone::default())
         .manage(listen_together::ListenTogether::default())
+        .manage(offline::OfflineBatchState::default())
         .on_window_event(|window, event| {
             use tauri::Manager;
             if window.label() != "main" {
@@ -179,6 +181,15 @@ pub fn run() {
                 catalog::save_offline_song,
                 catalog::list_offline_songs,
                 catalog::remove_offline_song,
+                offline::get_offline_cover_data_url,
+                offline::load_offline_library_snapshot,
+                offline::save_offline_library_snapshot,
+                offline::save_offline_playlist_tracks,
+                offline::download_tracks_offline,
+                offline::cancel_offline_batch,
+                offline::offline_batch_status,
+                offline::backfill_offline_assets,
+                desktop_settings::set_offline_mode,
                 catalog::audio_engine,
                 native_audio::list_audio_devices,
                 native_audio::get_audio_output,
@@ -213,6 +224,7 @@ pub fn run() {
                 discovery::track_comments,
                 stream_mode::stream_mode,
                 stream_mode::set_stream_mode,
+                stream_mode::network_quality,
                 audio_source::track_quality,
                 lyrics::song_lyrics,
                 lyrics::legacy_lyrics,

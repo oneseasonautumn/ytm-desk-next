@@ -19,9 +19,9 @@ fn build_relay_agent() -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(3)))
-        .timeout_recv_response(Some(Duration::from_secs(6)))
-        .timeout_recv_body(Some(Duration::from_secs(20)));
+        .timeout_connect(Some(Duration::from_secs(6)))
+        .timeout_recv_response(Some(Duration::from_secs(10)))
+        .timeout_recv_body(Some(Duration::from_secs(25)));
     if let Some(proxy_url) = crate::settings_tools::current_proxy() {
         if let Ok(proxy) = ureq::Proxy::new(&proxy_url) {
             builder = builder.proxy(Some(proxy));
@@ -281,14 +281,18 @@ impl Origin {
     }
 
     fn fetch_chunk_network(&self, first: u64, last: u64) -> Option<Chunk> {
-        for attempt in 0..3 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(if attempt == 1 { 120 } else { 300 }));
+        let delays_ms = [0u64, 150, 400, 900];
+        let started = std::time::Instant::now();
+        for (attempt, delay) in delays_ms.into_iter().enumerate() {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
             }
-            if let Some(chunk) = self.fetch_chunk_once(first, last, attempt == 2) {
+            if let Some(chunk) = self.fetch_chunk_once(first, last, attempt >= 2) {
+                crate::stream_mode::record_sample(started.elapsed(), true);
                 return Some(chunk);
             }
         }
+        crate::stream_mode::record_failure();
         None
     }
 

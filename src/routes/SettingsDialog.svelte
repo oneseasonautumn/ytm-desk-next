@@ -44,6 +44,12 @@
     void tick().then(() => { body?.scrollTo({top:0}); });
   }
   function shortcut(event:KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (event.key === 'Escape' && event.target === search && term.trim()) {
+      event.preventDefault();
+      term = '';
+      return;
+    }
     if ((event.ctrlKey||event.metaKey) && event.key.toLowerCase()==='h') {
       event.preventDefault();
       select('shortcuts');

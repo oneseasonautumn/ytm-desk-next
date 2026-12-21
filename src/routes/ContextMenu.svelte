@@ -132,7 +132,8 @@
 
 <svelte:window
   onkeydown={e => {
-    if (request && e.key === 'Escape') {
+    if (request && e.key === 'Escape' && !e.defaultPrevented && !e.isComposing) {
+      e.preventDefault();
       e.stopPropagation();
       onclose();
     }

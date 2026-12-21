@@ -35,6 +35,7 @@ pub(crate) struct Preferences {
     pub start_minimized: bool,
     pub system_titlebar: bool,
     pub zoom: u16,
+    pub offline_mode: bool,
 }
 
 impl Default for Preferences {
@@ -47,6 +48,7 @@ impl Default for Preferences {
             start_minimized: false,
             system_titlebar: false,
             zoom: 100,
+            offline_mode: false,
         }
     }
 }
@@ -115,6 +117,27 @@ impl DesktopSettings {
     pub fn current(&self) -> Preferences {
         self.0.lock().map(|value| *value).unwrap_or_default()
     }
+}
+
+pub(crate) fn is_offline_mode(app: &AppHandle) -> bool {
+    app.try_state::<DesktopSettings>()
+        .is_some_and(|settings| settings.current().offline_mode)
+}
+
+#[tauri::command]
+pub(crate) async fn set_offline_mode(
+    app: AppHandle,
+    state: State<'_, DesktopSettings>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut next = state.current();
+    next.offline_mode = enabled;
+    let file = data(&app, "desktop-preferences.json")?;
+    let bytes = serde_json::to_vec(&next).map_err(|_| "无法保存桌面设置")?;
+    crate::resume::write(&file, &bytes)?;
+    *state.0.lock().map_err(|_| "无法应用桌面设置")? = next;
+    crate::stream_mode::notify_offline_mode_changed(enabled);
+    Ok(enabled)
 }
 
 pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
@@ -254,6 +277,9 @@ pub(crate) async fn desktop_settings(
             return Err(error);
         }
         *state.0.lock().map_err(|_| "无法应用桌面设置")? = value;
+        if value.offline_mode != old.offline_mode {
+            crate::stream_mode::notify_offline_mode_changed(value.offline_mode);
+        }
         if !value.notifications && old.notifications {
             remove_notice(&app);
         }
@@ -459,12 +485,28 @@ pub(crate) fn wallpaper_palette(app: AppHandle) -> Result<Option<String>, String
 }
 
 #[tauri::command]
-pub(crate) async fn artwork_accent(cover: String, light: bool) -> Result<Option<String>, String> {
+pub(crate) async fn artwork_accent(
+    app: AppHandle,
+    cover: String,
+    light: bool,
+) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let data = if cover.starts_with("file://") || std::path::Path::new(&cover).is_absolute() {
+        use base64::Engine as _;
+        let data = if let Some(b64) = cover
+            .strip_prefix("data:image/")
+            .and_then(|rest| rest.split_once(";base64,"))
+            .map(|(_, payload)| payload)
+        {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|_| "无法解码本地封面")?
+        } else if cover.starts_with("file://") || std::path::Path::new(&cover).is_absolute() {
             let path_str = cover.strip_prefix("file://").unwrap_or(&cover);
             std::fs::read(path_str).map_err(|_| "无法读取本地封面")?
         } else {
+            if is_offline_mode(&app) {
+                return Ok(None);
+            }
             let Some(url) = crate::discord::cover_url(&cover).filter(|url| url.len() <= 2048) else {
                 return Ok(None);
             };

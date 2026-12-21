@@ -27,6 +27,9 @@
     refreshStorage,
     openOfflineFolder,
     clearLyrics,
+    offlineMode = false,
+    isOnline = true,
+    setOfflineMode,
     translate: t = (s: string) => s,
   }: {
     smart: boolean;
@@ -38,6 +41,9 @@
     refreshStorage: () => Promise<void>;
     openOfflineFolder: () => Promise<void> | void;
     clearLyrics: () => Promise<void>;
+    offlineMode?: boolean;
+    isOnline?: boolean;
+    setOfflineMode?: (enabled: boolean) => Promise<void> | void;
     translate?: Translate;
   } = $props();
 
@@ -212,6 +218,21 @@
 <div class="storage-page">
   <!-- Network / Proxy -->
   <h3 class="settings-group-title first-title">{t('网路')}</h3>
+  {#if setOfflineMode}
+    <label class="setting-row">
+      <span>
+        <strong>{t('离线模式')}</strong>
+        <small>{t(isOnline ? '手动启用后仅播放本地已下载与缓存内容，不发起在线网络请求。' : '当前设备已断开网络连接，应用已自动切换至离线模式。')}</small>
+      </span>
+      <input
+        type="checkbox"
+        role="switch"
+        checked={offlineMode}
+        disabled={busy}
+        onchange={e => void setOfflineMode(e.currentTarget.checked)}
+      />
+    </label>
+  {/if}
   <div class="storage-card">
     <div class="proxy-head">
       <strong>{t('HTTP/HTTPS Proxy 代理服务器')}</strong>
@@ -234,7 +255,7 @@
       </button>
     </div>
     {#if proxyMessage}
-      <p class="storage-msg" role="status">{proxyMessage}</p>
+      <p class="storage-msg" role="status">{t(proxyMessage)}</p>
     {/if}
   </div>
 
@@ -429,7 +450,7 @@
           <div class="usage-title">
             <strong>{t('导入 CSV 歌单（Spotify / 通用格式）')}</strong>
             <button class="mini-pill" disabled={csvBusy} onclick={() => csvPicker.click()}>
-              <FileSpreadsheet size={12} /> {csvBusy ? '正在导入…' : '选择 CSV 文件'}
+              <FileSpreadsheet size={12} /> {t(csvBusy ? '正在导入…' : '选择 CSV 文件')}
             </button>
             <input
               hidden
@@ -446,7 +467,7 @@
   </div>
 
   {#if storageNotice}
-    <p class="storage-msg" role="status">{storageNotice}</p>
+    <p class="storage-msg" role="status">{t(storageNotice)}</p>
   {/if}
 </div>
 

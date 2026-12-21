@@ -61,14 +61,23 @@ async function discover(selfHostId = '', timeoutMs = 1400) {
     }
   };
 
-  await new Promise((resolve, reject) => {
-    socket.once('error', reject);
-    socket.bind(0, '0.0.0.0', () => {
-      socket.setBroadcast(true);
-      sendBurst();
-      resolve();
+  try {
+    await new Promise((resolve, reject) => {
+      const onErr = err => reject(err);
+      socket.once('error', onErr);
+      socket.bind(0, '0.0.0.0', () => {
+        socket.off('error', onErr);
+        try {
+          socket.setBroadcast(true);
+          sendBurst();
+        } catch {}
+        resolve();
+      });
     });
-  });
+  } catch (err) {
+    try { socket.close(); } catch {}
+    throw err;
+  }
   socket.on('error', () => {});
 
   const retryTimers = [];
