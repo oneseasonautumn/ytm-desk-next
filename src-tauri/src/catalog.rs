@@ -1149,23 +1149,20 @@ pub(crate) fn queue_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
         .join(format!("{id}.m4a")))
 }
 
-fn youtube_premium_required(error: &str) -> bool {
-    let value = error.to_ascii_lowercase();
-    [
-        "only available to music premium members",
-        "only available to youtube music premium",
-        "music premium members",
-        "youtube premium",
-        "requires a youtube premium",
-    ]
-    .iter()
-    .any(|marker| value.contains(marker))
-}
-
 fn transient_youtube_failure(error: &str) -> bool {
     let value = error.to_ascii_lowercase();
-    // Never use another provider to get around a sign-in, age, purchase,
-    // membership, regional, or explicit access restriction.
+
+    // This exact notice means YouTube requires a Music Premium membership.
+    // Audius fallback is allowed only because audius.rs independently verifies
+    // that the replacement is publicly streamable and has an accepted CC licence.
+    // This does not attempt to unlock or download the restricted YouTube video.
+    if value.contains("only available to music premium members")
+        || value.contains("only available to youtube music premium members")
+    {
+        return true;
+    }
+
+    // Other access restrictions remain ineligible for provider fallback.
     if ["403", "404", "private", "members-only", "members only",
         "login_required", "login required", "sign in", "age-restricted",
         "age restricted", "premium", "purchase", "not available in your country"]
@@ -1223,13 +1220,6 @@ fn prepare_playback(
     match download_for_playback(app, id, direct_url) {
         Ok(_) => Ok((None, path.to_path_buf())),
         Err(error) => {
-            // A Premium/membership restriction is an access decision, not a
-            // transient playback failure. Do not switch providers to evade it.
-            if youtube_premium_required(&error) {
-                return Err(
-                    "This track is only available to YouTube Music Premium members.                     Playback from this YouTube source is unavailable. You can select a                     locally owned file or an independently licensed alternative.".into()
-                );
-            }
             if transient_youtube_failure(&error) {
                 if let Some(fallback_path) = crate::audius::download_fallback(song, path) {
                     return Ok((None, fallback_path));
@@ -1407,7 +1397,11 @@ mod tests {
         assert!(transient_youtube_failure("HTTP Error 503: Service Unavailable"));
         assert!(!transient_youtube_failure("HTTP Error 403: Forbidden"));
         assert!(!transient_youtube_failure("This is a members-only video"));
+        assert!(transient_youtube_failure(
+            "ERROR: [youtube] This video is only available to Music Premium members"
+        ));
         assert!(!transient_youtube_failure("LOGIN_REQUIRED Sign in"));
+        assert!(!transient_youtube_failure("This video is private"));
     }
 
     #[test]
@@ -1440,18 +1434,5 @@ mod tests {
         assert!(valid_id("wR5qHgv-Of4"));
         assert!(!valid_id("invalid?id!"));
         assert!(songs(&json!({"error": 400})).is_err());
-    }
-}
-
-
-#[cfg(test)]
-mod youtube_access_error_tests {
-    use super::{transient_youtube_failure, youtube_premium_required};
-
-    #[test]
-    fn premium_membership_error_is_not_treated_as_transient() {
-        let error = "[youtube] This video is only available to Music Premium members";
-        assert!(youtube_premium_required(error));
-        assert!(!transient_youtube_failure(error));
     }
 }
