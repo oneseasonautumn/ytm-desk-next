@@ -140,7 +140,7 @@ pub(crate) fn download_fallback(
         return None;
     }
     let bytes = response.body_mut().with_config()
-        .limit(MAX_TRACK_BYTES as usize)
+        .limit(MAX_TRACK_BYTES)
         .read_to_vec().ok()?;
     if bytes.len() < 1024 || bytes.len() as u64 > MAX_TRACK_BYTES
         || !bytes.starts_with(b"ID3") && !bytes.starts_with(&[0xff, 0xfb])
