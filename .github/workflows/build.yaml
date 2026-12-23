@@ -34,10 +34,7 @@ jobs:
       - name: Install frontend deps
         run: npm ci
 
-      - name: Build frontend
-        run: npm run build
-
-      - name: Build Tauri app (NSIS installer)
+      - name: Build Tauri app (Windows NSIS installer)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -48,11 +45,23 @@ jobs:
           prerelease: false
           args: --target x86_64-pc-windows-msvc
 
-      - name: Upload build artifacts
+      - name: Verify installer output
+        shell: pwsh
+        run: |
+          $installerDir = "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          $installers = Get-ChildItem -Path $installerDir -Filter *.exe -File -ErrorAction SilentlyContinue
+          if (-not $installers) {
+            Write-Error "No NSIS .exe installer was produced in $installerDir"
+            Get-ChildItem -Path "src-tauri/target" -Recurse -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.Extension -in '.exe', '.msi' } |
+              Select-Object -ExpandProperty FullName
+            exit 1
+          }
+          $installers | Select-Object FullName, Length
+
+      - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: ytm-desk-next-windows
-          path: |
-            src-tauri/target/release/bundle/**/*.exe
-            src-tauri/target/release/bundle/**/*.msi
-          if-no-files-found: ignore
+          name: ytm-desk-next-windows-installer
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          if-no-files-found: error
