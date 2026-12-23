@@ -1149,6 +1149,19 @@ pub(crate) fn queue_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
         .join(format!("{id}.m4a")))
 }
 
+fn youtube_premium_required(error: &str) -> bool {
+    let value = error.to_ascii_lowercase();
+    [
+        "only available to music premium members",
+        "only available to youtube music premium",
+        "music premium members",
+        "youtube premium",
+        "requires a youtube premium",
+    ]
+    .iter()
+    .any(|marker| value.contains(marker))
+}
+
 fn transient_youtube_failure(error: &str) -> bool {
     let value = error.to_ascii_lowercase();
     // Never use another provider to get around a sign-in, age, purchase,
@@ -1210,6 +1223,13 @@ fn prepare_playback(
     match download_for_playback(app, id, direct_url) {
         Ok(_) => Ok((None, path.to_path_buf())),
         Err(error) => {
+            // A Premium/membership restriction is an access decision, not a
+            // transient playback failure. Do not switch providers to evade it.
+            if youtube_premium_required(&error) {
+                return Err(
+                    "This track is only available to YouTube Music Premium members.                     Playback from this YouTube source is unavailable. You can select a                     locally owned file or an independently licensed alternative.".into()
+                );
+            }
             if transient_youtube_failure(&error) {
                 if let Some(fallback_path) = crate::audius::download_fallback(song, path) {
                     return Ok((None, fallback_path));
@@ -1420,5 +1440,18 @@ mod tests {
         assert!(valid_id("wR5qHgv-Of4"));
         assert!(!valid_id("invalid?id!"));
         assert!(songs(&json!({"error": 400})).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod youtube_access_error_tests {
+    use super::{transient_youtube_failure, youtube_premium_required};
+
+    #[test]
+    fn premium_membership_error_is_not_treated_as_transient() {
+        let error = "[youtube] This video is only available to Music Premium members";
+        assert!(youtube_premium_required(error));
+        assert!(!transient_youtube_failure(error));
     }
 }
