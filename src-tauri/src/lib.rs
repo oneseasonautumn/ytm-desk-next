@@ -1,4 +1,5 @@
 mod account;
+mod audius;
 mod audio_relay;
 mod audio_source;
 mod stream_mode;

@@ -290,7 +290,7 @@ pub(crate) fn cached_disk_audio(app: &AppHandle, id: &str) -> Option<PathBuf> {
     }
     let cache = app.state::<OnlineCache>();
     let dir = &cache.directory;
-    for ext in ["m4a", "webm"] {
+    for ext in ["m4a", "webm", "mp3"] {
         let p = dir.join(format!("{id}.{ext}"));
         if p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Some(p);
@@ -1149,16 +1149,35 @@ pub(crate) fn queue_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
         .join(format!("{id}.m4a")))
 }
 
+fn transient_youtube_failure(error: &str) -> bool {
+    let value = error.to_ascii_lowercase();
+    // Never use another provider to get around a sign-in, age, purchase,
+    // membership, regional, or explicit access restriction.
+    if ["403", "404", "private", "members-only", "members only",
+        "login_required", "login required", "sign in", "age-restricted",
+        "age restricted", "premium", "purchase", "not available in your country"]
+        .iter().any(|marker| value.contains(marker))
+    {
+        return false;
+    }
+    ["timed out", "timeout", "connection reset", "connection refused",
+        "temporary failure", "network is unreachable", "name or service not known",
+        "http error 429", "http error 500", "http error 502", "http error 503",
+        "http error 504"]
+        .iter().any(|marker| value.contains(marker))
+}
+
 fn prepare_playback(
     app: &AppHandle,
-    id: &str,
+    song: &Song,
     path: &std::path::Path,
     reuse_resident_mpv: bool,
-) -> Result<Option<crate::native_audio::Session>, String> {
+) -> Result<(Option<crate::native_audio::Session>, PathBuf), String> {
+    let id = song.id.as_str();
     let has_local = path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
         || cached_disk_audio(app, id).is_some();
     if has_local {
-        return Ok(None);
+        return Ok((None, path.to_path_buf()));
     }
     if crate::desktop_settings::is_offline_mode(app) {
         return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
@@ -1172,7 +1191,7 @@ fn prepare_playback(
         if reuse_resident_mpv && mpv.is_some() {
             // Stream URL is now hot in OnlineCache.resolved; let playback::open_track
             // hot-swap inside the resident YtmMpv.exe with zero process spawn!
-            return Ok(None);
+            return Ok((None, path.to_path_buf()));
         }
         if let Ok(session) =
             open_online_session(app, mpv.as_deref(), helper.as_deref(), id, resolved, 0.0, false)
@@ -1180,7 +1199,7 @@ fn prepare_playback(
             if !resolved.is_hls {
                 remember_audio(app, id, &resolved.url);
             }
-            return Ok(Some(session));
+            return Ok((Some(session), path.to_path_buf()));
         }
         clear_resolved_audio(app, id);
     }
@@ -1188,8 +1207,17 @@ fn prepare_playback(
         .as_ref()
         .filter(|s| !s.is_hls && !s.is_opus)
         .map(|s| s.url.as_str());
-    download_for_playback(app, id, direct_url)?;
-    Ok(None)
+    match download_for_playback(app, id, direct_url) {
+        Ok(_) => Ok((None, path.to_path_buf())),
+        Err(error) => {
+            if transient_youtube_failure(&error) {
+                if let Some(fallback_path) = crate::audius::download_fallback(song, path) {
+                    return Ok((None, fallback_path));
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1255,16 +1283,19 @@ pub(crate) async fn queue_collection(
     let pb_for_enrich = playback.inner().clone();
     let player = playback.inner().clone();
     let (entries, session) = tauri::async_runtime::spawn_blocking(move || {
-        let entries: Vec<_> = filtered
+        let mut entries: Vec<_> = filtered
             .into_iter()
             .map(|song| Ok((queue_path(&app, &song.id)?, song)))
             .collect::<Result<_, String>>()?;
         let session = if matches!(mode, crate::playback::QueueMode::Play) {
-            let (path, song) = &entries[start];
-            if let Some(prepared) = player.claim_prepared(path) {
+            let (path, song) = entries[start].clone();
+            if let Some(prepared) = player.claim_prepared(&path) {
                 Some(prepared)
             } else {
-                prepare_playback(&app, &song.id, path, player.has_resident_mpv())?
+                let (session, resolved_path) =
+                    prepare_playback(&app, &song, &path, player.has_resident_mpv())?;
+                entries[start].0 = resolved_path;
+                session
             }
         } else {
             None
@@ -1325,15 +1356,16 @@ pub(crate) async fn play_song(
     };
     let app_for_enrich = app.clone();
     let id = song.id.clone();
+    let prep_song = song.clone();
     let player = playback.clone();
     let (path, session) = tauri::async_runtime::spawn_blocking(move || {
         let path = queue_path(&app, &id)?;
-        let session = if let Some(prepared) = player.claim_prepared(&path) {
-            Some(prepared)
+        let (session, resolved_path) = if let Some(prepared) = player.claim_prepared(&path) {
+            (Some(prepared), path)
         } else {
-            prepare_playback(&app, &id, &path, player.has_resident_mpv())?
+            prepare_playback(&app, &prep_song, &path, player.has_resident_mpv())?
         };
-        Ok::<_, String>((path, session))
+        Ok::<_, String>((resolved_path, session))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1349,6 +1381,15 @@ pub(crate) async fn play_song(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audius_fallback_is_limited_to_transient_youtube_failures() {
+        assert!(transient_youtube_failure("Connection timed out"));
+        assert!(transient_youtube_failure("HTTP Error 503: Service Unavailable"));
+        assert!(!transient_youtube_failure("HTTP Error 403: Forbidden"));
+        assert!(!transient_youtube_failure("This is a members-only video"));
+        assert!(!transient_youtube_failure("LOGIN_REQUIRED Sign in"));
+    }
+
     #[test]
     fn refreshes_only_after_a_media_403() {
         let mut attempts = Vec::new();
