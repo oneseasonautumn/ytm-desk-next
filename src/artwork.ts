@@ -6,6 +6,9 @@ export type Cover = {
   cover?: string;
   localCover?: string;
   coverAlternatives?: string[];
+  /** Separate album-art URL, used in place of a music video's own thumbnail when present. */
+  albumCover?: string;
+  kind?: string;
 };
 
 let offlineArtworkPreferred = false;
@@ -103,7 +106,10 @@ export function upgradeArtworkUrl(raw: string, size = 1200): string {
 export function artworkSources(item?: Cover | null, other?: Cover | null): string[] {
   const localItem = item?.localCover || getLocalCover(item?.id);
   const localOther = other?.localCover || getLocalCover(other?.id);
-  const remoteCandidates = [item?.cover, ...(item?.coverAlternatives ?? []), other?.cover, ...(other?.coverAlternatives ?? [])];
+  // For music videos, prefer the track's album art over the video's own thumbnail/frame.
+  const isVideo = item?.kind === 'video';
+  const albumFirst = isVideo ? [item?.albumCover, other?.albumCover] : [];
+  const remoteCandidates = [...albumFirst, item?.cover, ...(item?.coverAlternatives ?? []), other?.cover, ...(other?.coverAlternatives ?? [])];
   const candidates = offlineArtworkPreferred
     ? [localItem, localOther, ...remoteCandidates]
     : [...remoteCandidates, localItem, localOther];
@@ -119,7 +125,10 @@ export function artworkSources(item?: Cover | null, other?: Cover | null): strin
     if (upgraded && upgraded !== clean) values.push(upgraded);
     values.push(clean);
   }
-  if (!offlineArtworkPreferred && item?.id && /^[\w-]{11}$/.test(item.id)) {
+  // Skip the per-video YouTube thumbnail fallback for music videos when album art is available,
+  // so the video's own frame doesn't show up in place of the album cover.
+  const hasAlbumArt = isVideo && albumFirst.some(url => !!safeArtwork(url));
+  if (!offlineArtworkPreferred && !hasAlbumArt && item?.id && /^[\w-]{11}$/.test(item.id)) {
     values.push(
       `https://i.ytimg.com/vi/${item.id}/maxresdefault.jpg`,
       `https://i.ytimg.com/vi/${item.id}/sddefault.jpg`,

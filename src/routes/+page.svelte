@@ -95,7 +95,7 @@
   const restoreQueue = $derived(playback.restoreQueue);
   const duration = $derived(playback.duration ?? 0);
   let revision = 0;
-  type Song = { id: string; title: string; detail: string; cover: string; localCover?: string; coverAlternatives?: string[]; kind?: string; artistId?: string; album?: string };
+  type Song = { id: string; title: string; detail: string; cover: string; localCover?: string; coverAlternatives?: string[]; kind?: string; artistId?: string; album?: string; albumCover?: string };
   type OfflineSongMeta = {
     id: string;
     title: string;
