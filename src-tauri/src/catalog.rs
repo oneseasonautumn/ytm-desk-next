@@ -1149,69 +1149,122 @@ pub(crate) fn queue_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
         .join(format!("{id}.m4a")))
 }
 
-pub(crate) fn is_music_premium_restriction(error: &str) -> bool {
-    let value = error.to_ascii_lowercase();
-    value.contains("only available to music premium members")
-        || value.contains("only available to youtube music premium members")
+
+fn normalized_match_text(value: &str) -> String {
+    value.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
-pub(crate) fn download_audius_for_premium_restriction(
-    song: &Song,
-    cache_path: &std::path::Path,
-    native_error: &str,
-) -> Result<PathBuf, String> {
-    // Only an explicit Music Premium restriction may select an alternate source.
-    if !is_music_premium_restriction(native_error) {
-        return Err("The native error is not a Music Premium restriction.".into());
-    }
-    crate::audius::download_fallback(song, cache_path)
+fn is_cover_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    let words = lower.split(|c: char| !c.is_alphanumeric()).collect::<Vec<_>>();
+    words.iter().any(|w| matches!(*w, "cover" | "covered" | "karaoke"))
+        || ["カバー", "歌ってみた", "弾いてみた", "cover version", "カヴァー"]
+            .iter().any(|marker| lower.contains(marker))
 }
 
-fn transient_youtube_failure(error: &str) -> bool {
-    let value = error.to_ascii_lowercase();
-
-    // Audius fallback is allowed only because audius.rs independently verifies
-    // that the replacement is publicly streamable and has an accepted CC licence.
-    // This does not attempt to unlock or download the restricted YouTube video.
-    if is_music_premium_restriction(&value) {
-        return true;
-    }
-
-    // Other access restrictions remain ineligible for provider fallback.
-    if ["403", "404", "private", "members-only", "members only",
-        "login_required", "login required", "sign in", "age-restricted",
-        "age restricted", "premium", "purchase", "not available in your country"]
-        .iter().any(|marker| value.contains(marker))
-    {
-        return false;
-    }
-    ["timed out", "timeout", "connection reset", "connection refused",
-        "temporary failure", "network is unreachable", "name or service not known",
-        "http error 429", "http error 500", "http error 502", "http error 503",
-        "http error 504"]
-        .iter().any(|marker| value.contains(marker))
+fn lyrics_video_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    ["lyrics", "lyric video", "歌詞", "字幕", "with lyrics"]
+        .iter().any(|marker| lower.contains(marker))
 }
 
-pub(crate) fn download_with_audius_fallback(
+fn youtube_alternative_ids(
     app: &AppHandle,
     song: &Song,
-    cache_path: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let tools = audio_tools(app)?;
+    let query_base = format!("{} {}", song.title, song.detail);
+    let queries = [
+        format!("ytsearch12:{} lyrics", query_base),
+        format!("ytsearch12:{} 歌詞", query_base),
+        format!("ytsearch12:{}", query_base),
+    ];
+    let mut ranked: Vec<(i32, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    let target_title = normalized_match_text(&song.title);
+    let target_detail = normalized_match_text(&song.detail);
+
+    for query in queries {
+        let mut command = std::process::Command::new(tools.join("yt-dlp.exe"));
+        command.creation_flags(0x08000000)
+            .args(["--ignore-config", "--no-warnings", "--no-progress", "--flat-playlist",
+                   "--dump-single-json", "--skip-download", "--socket-timeout", "10", "--retries", "1"])
+            .arg("--js-runtimes")
+            .arg(format!("quickjs:{}", tools.join("qjs.exe").display()));
+        if let Some(proxy) = crate::settings_tools::current_proxy() {
+            command.args(["--proxy", &proxy]);
+        }
+        command.arg("--").arg(&query);
+        let Some(output) = run_ytdlp_with_timeout(command, Duration::from_secs(18)) else { continue };
+        if !output.status.success() || output.stdout.len() > 2_000_000 { continue; }
+        let Ok(data) = serde_json::from_slice::<Value>(&output.stdout) else { continue };
+        let entries = data.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(Value::as_str).filter(|id| valid_id(id)) else { continue };
+            let title = entry.get("title").and_then(Value::as_str).unwrap_or("");
+            if title.is_empty() || is_cover_title(title) { continue; }
+            // Do not select private, members-only, or otherwise restricted alternatives.
+            if let Some(availability) = entry.get("availability").and_then(Value::as_str) {
+                if availability != "public" { continue; }
+            }
+            let normalized = normalized_match_text(title);
+            let title_match = !target_title.is_empty() && (normalized.contains(&target_title) || target_title.contains(&normalized));
+            if !title_match { continue; }
+            let uploader = entry.get("uploader").or_else(|| entry.get("channel"))
+                .and_then(Value::as_str).unwrap_or("");
+            let uploader_norm = normalized_match_text(uploader);
+            let artist_match = !target_detail.is_empty() &&
+                target_detail.split(|c: char| !c.is_alphanumeric()).filter(|x| x.len() > 2)
+                    .any(|token| uploader_norm.contains(token));
+            let lyrics = lyrics_video_title(title);
+            let mut score = 100;
+            if artist_match { score += 35; }
+            if lyrics { score += 50; }
+            if let Some(duration) = entry.get("duration").and_then(Value::as_f64) {
+                if duration < 45.0 || duration > 900.0 { score -= 30; }
+            }
+            if seen.insert(id.to_owned()) {
+                ranked.push((score, id.to_owned()));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    if ranked.is_empty() {
+        return Err("No public, non-cover YouTube alternative with a matching title was found.".to_owned());
+    }
+    Ok(ranked.into_iter().map(|(_, id)| id).collect())
+}
+
+pub(crate) fn download_youtube_alternative(
+    app: &AppHandle,
+    song: &Song,
+) -> Result<PathBuf, String> {
+    let candidates = youtube_alternative_ids(app, song)?;
+    let cache = app.state::<OnlineCache>();
+    let tools = audio_tools(app)?;
+    let mut failures = Vec::new();
+    for alternative_id in candidates.into_iter().take(12) {
+        match prepare_song(&cache, tools.clone(), &alternative_id, None) {
+            Ok(path) => return Ok(path),
+            Err(error) => failures.push(format!("{alternative_id}: {error}")),
+        }
+    }
+    Err(format!("All matching public YouTube alternatives failed: {}", failures.join(" | ")))
+}
+
+pub(crate) fn download_with_youtube_fallback(
+    app: &AppHandle,
+    song: &Song,
+    _cache_path: &std::path::Path,
     direct_url: Option<&str>,
 ) -> Result<PathBuf, String> {
     match download_for_playback(app, &song.id, direct_url) {
         Ok(path) => Ok(path),
-        Err(error) => {
-            if is_music_premium_restriction(&error) {
-                return crate::audius::download_fallback(song, cache_path)
-                    .map_err(|fallback_error| format!("{error} · Audius fallback failed: {fallback_error}"));
-            }
-            if transient_youtube_failure(&error) {
-                if let Ok(fallback_path) = crate::audius::download_fallback(song, cache_path) {
-                    return Ok(fallback_path);
-                }
-            }
-            Err(error)
-        }
+        Err(original_error) => download_youtube_alternative(app, song)
+            .map_err(|fallback_error| format!("{original_error} · YouTube fallback failed: {fallback_error}")),
     }
 }
 
@@ -1255,7 +1308,7 @@ fn prepare_playback(
         .as_ref()
         .filter(|s| !s.is_hls && !s.is_opus)
         .map(|s| s.url.as_str());
-    match download_with_audius_fallback(app, song, path, direct_url) {
+    match download_with_youtube_fallback(app, song, path, direct_url) {
         Ok(downloaded_path) => Ok((None, downloaded_path)),
         Err(error) => Err(error),
     }
@@ -1423,17 +1476,7 @@ pub(crate) async fn play_song(
 mod tests {
     use super::*;
     #[test]
-    fn audius_fallback_is_limited_to_transient_youtube_failures() {
-        assert!(transient_youtube_failure("Connection timed out"));
-        assert!(transient_youtube_failure("HTTP Error 503: Service Unavailable"));
-        assert!(!transient_youtube_failure("HTTP Error 403: Forbidden"));
-        assert!(!transient_youtube_failure("This is a members-only video"));
-        assert!(transient_youtube_failure(
-            "ERROR: [youtube] This video is only available to Music Premium members"
-        ));
-        assert!(!transient_youtube_failure("LOGIN_REQUIRED Sign in"));
-        assert!(!transient_youtube_failure("This video is private"));
-    }
+
 
     #[test]
     fn refreshes_only_after_a_media_403() {

@@ -935,16 +935,14 @@ impl Player {
                 return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
             }
             if let Some(error) = native_failure {
-                if crate::catalog::is_music_premium_restriction(error) {
-                    let fallback_path = crate::catalog::download_audius_for_premium_restriction(
-                        song, path, error,
-                    ).map_err(|fallback_error| format!(
-                        "YouTube Music Premium restriction; Audius fallback failed: {fallback_error}"
-                    ))?;
-                    return self.open_disk_path(
-                        &fallback_path, position, mpv.as_deref(), helper.as_deref(),
-                    );
-                }
+                let fallback_path = crate::catalog::download_youtube_alternative(
+                    app, song,
+                ).map_err(|fallback_error| format!(
+                    "YouTube stream failed ({error}); alternative-video fallback failed: {fallback_error}"
+                ))?;
+                return self.open_disk_path(
+                    &fallback_path, position, mpv.as_deref(), helper.as_deref(),
+                );
             }
             let stream = crate::catalog::resolved_audio(app, &song.id);
             if allow_stream {
@@ -1009,10 +1007,9 @@ impl Player {
                 .as_ref()
                 .filter(|s| !s.is_hls && !s.is_opus)
                 .map(|s| s.url.as_str());
-            // A stream may fail after the initial session was created (for example,
-            // when YouTube later reports a Music Premium restriction). Route this
-            // retry through the same Audius fallback used during initial preparation.
-            let dl_path = crate::catalog::download_with_audius_fallback(
+            // If the original YouTube stream fails after opening, retry with a
+            // separately discovered public YouTube upload while preserving metadata.
+            let dl_path = crate::catalog::download_with_youtube_fallback(
                 app, song, path, dl_url,
             )?;
             return self.open_disk_path(&dl_path, position, mpv.as_deref(), helper.as_deref());
