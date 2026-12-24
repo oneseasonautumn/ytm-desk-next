@@ -787,11 +787,11 @@ impl Player {
         match prepared {
             Some(session) if session.paused => {
                 if self.activate_native(session).is_err() {
-                    self.open_track(&path, position, true, true)?;
+                    self.open_track(&path, position, true, true, None)?;
                 }
             }
             Some(session) => self.activate_native(session)?,
-            None => self.open_track(&path, position, true, true)?,
+            None => self.open_track(&path, position, true, true, None)?,
         }
         self.resume_at = None;
         self.lyrics = read_lyrics(&path);
@@ -908,6 +908,7 @@ impl Player {
         position: f64,
         allow_native: bool,
         allow_stream: bool,
+        native_failure: Option<&str>,
     ) -> Result<(), String> {
         let helper = self
             .app
@@ -932,6 +933,15 @@ impl Player {
         if let Some((app, song)) = self.app.as_ref().zip(self.online.get(path)) {
             if crate::desktop_settings::is_offline_mode(app) {
                 return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
+            }
+            if let Some(error) = native_failure {
+                if let Some(fallback_path) = crate::catalog::download_audius_for_premium_restriction(
+                    song, path, error,
+                ) {
+                    return self.open_disk_path(
+                        &fallback_path, position, mpv.as_deref(), helper.as_deref(),
+                    );
+                }
             }
             let stream = crate::catalog::resolved_audio(app, &song.id);
             if allow_stream {
@@ -1185,7 +1195,7 @@ impl Player {
                         return;
                     };
                     self.error = self
-                        .open_track(&path, position, was_stream, false)
+                        .open_track(&path, position, was_stream, false, Some(&native_error))
                         .err()
                         .map(|message| format!("{native_error} · {message}"));
                     if was_paused && self.error.is_none() {

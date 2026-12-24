@@ -1149,16 +1149,33 @@ pub(crate) fn queue_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
         .join(format!("{id}.m4a")))
 }
 
+pub(crate) fn is_music_premium_restriction(error: &str) -> bool {
+    let value = error.to_ascii_lowercase();
+    value.contains("only available to music premium members")
+        || value.contains("only available to youtube music premium members")
+}
+
+pub(crate) fn download_audius_for_premium_restriction(
+    song: &Song,
+    cache_path: &std::path::Path,
+    native_error: &str,
+) -> Option<PathBuf> {
+    // The native stream can report this restriction after the initial session
+    // has already been opened. In that path, yt-dlp is never called again, so
+    // the error must be passed directly to the fallback decision.
+    if !is_music_premium_restriction(native_error) {
+        return None;
+    }
+    crate::audius::download_fallback(song, cache_path)
+}
+
 fn transient_youtube_failure(error: &str) -> bool {
     let value = error.to_ascii_lowercase();
 
-    // This exact notice means YouTube requires a Music Premium membership.
     // Audius fallback is allowed only because audius.rs independently verifies
     // that the replacement is publicly streamable and has an accepted CC licence.
     // This does not attempt to unlock or download the restricted YouTube video.
-    if value.contains("only available to music premium members")
-        || value.contains("only available to youtube music premium members")
-    {
+    if is_music_premium_restriction(&value) {
         return true;
     }
 
