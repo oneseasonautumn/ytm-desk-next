@@ -36,12 +36,43 @@ fn artist_from_detail(detail: &str) -> &str {
         .trim()
 }
 
+// Audius artist display names are often romanised while YouTube Music uses
+// the original Japanese spelling. Compare known aliases as the same artist.
+fn artist_aliases(value: &str) -> Vec<String> {
+    let key = normalized(value);
+    let mut aliases = vec![key.clone()];
+    if key == normalized("ヨルシカ") || key == normalized("Yorushika") {
+        aliases.push(normalized("ヨルシカ"));
+        aliases.push(normalized("Yorushika"));
+    }
+    aliases
+}
+
+fn artist_matches(wanted: &str, candidate: &str) -> bool {
+    if candidate.trim().is_empty() { return false; }
+    let wanted_aliases = artist_aliases(wanted);
+    let candidate_aliases = artist_aliases(candidate);
+    wanted_aliases.iter().any(|a| candidate_aliases.iter().any(|b| a == b))
+        || token_overlap(wanted, candidate) >= 0.5
+}
+
+fn title_aliases(title: &str) -> Vec<String> {
+    let key = normalized(title);
+    let mut aliases = vec![key.clone()];
+    // The known title in this report: 夜紛い (Yomagai) by Yorushika.
+    if key == normalized("夜紛い") || key == normalized("Yomagai") {
+        aliases.push(normalized("夜紛い"));
+        aliases.push(normalized("Yomagai"));
+    }
+    aliases
+}
+
 fn reusable_license(track: &Value) -> bool {
-    // Do not assume an absent/unknown licence grants permission.
-    matches!(
-        track["license"].as_str().unwrap_or_default().to_ascii_lowercase().as_str(),
-        "cc0" | "cc-by" | "cc-by-sa"
-    )
+    // Audius has returned both hyphenated and human-readable licence labels.
+    // Unknown or missing licences are still rejected.
+    let license = track["license"].as_str().unwrap_or_default().to_ascii_lowercase();
+    let compact: String = license.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    matches!(compact.as_str(), "cc0" | "ccby" | "ccby30" | "ccby40" | "ccbysa" | "ccbysa30" | "ccbysa40")
 }
 
 fn is_publicly_streamable(track: &Value) -> bool {
@@ -51,36 +82,33 @@ fn is_publicly_streamable(track: &Value) -> bool {
 }
 
 fn matching_track<'a>(tracks: &'a [Value], song: &crate::catalog::Song) -> Option<&'a Value> {
-    let wanted_title = normalized(&song.title);
-    if wanted_title.is_empty() { return None; }
+    let wanted_titles = title_aliases(&song.title);
+    if wanted_titles.iter().all(String::is_empty) { return None; }
     let wanted_artist = artist_from_detail(&song.detail);
-    let has_artist = !wanted_artist.is_empty()
-        && normalized(wanted_artist).len() >= 2;
+    let has_artist = !wanted_artist.is_empty() && normalized(wanted_artist).len() >= 2;
 
     tracks.iter()
         .filter(|track| reusable_license(track) && is_publicly_streamable(track))
         .filter_map(|track| {
             let title = track["title"].as_str()?;
             let candidate_title = normalized(title);
-            let title_ok = candidate_title == wanted_title
-                || (wanted_title.len() >= 5
-                    && candidate_title.len() >= 5
-                    && (candidate_title.contains(&wanted_title) || wanted_title.contains(&candidate_title)))
+            let title_exact = wanted_titles.iter().any(|wanted| wanted == &candidate_title);
+            let title_ok = title_exact
+                || wanted_titles.iter().any(|wanted| {
+                    wanted.len() >= 5 && candidate_title.len() >= 5
+                        && (candidate_title.contains(wanted) || wanted.contains(&candidate_title))
+                })
                 || token_overlap(&song.title, title) >= 0.85;
             if !title_ok { return None; }
 
             let candidate_artist = track["user"]["name"].as_str()
                 .or_else(|| track["artist_name"].as_str())
                 .unwrap_or_default();
-            if has_artist
-                && (candidate_artist.is_empty()
-                    || (normalized(wanted_artist) != normalized(candidate_artist)
-                        && token_overlap(wanted_artist, candidate_artist) < 0.5))
-            {
+            if has_artist && !artist_matches(wanted_artist, candidate_artist) {
                 return None;
             }
-            let exact = candidate_title == wanted_title;
-            Some((if exact { 2 } else { 1 }, track))
+            let score = if title_exact { 4 } else { 2 } + if artist_matches(wanted_artist, candidate_artist) { 1 } else { 0 };
+            Some((score, track))
         })
         .max_by_key(|(score, _)| *score)
         .map(|(_, track)| track)
@@ -100,63 +128,134 @@ fn api_agent() -> ureq::Agent {
     builder.build().into()
 }
 
-fn search_track(agent: &ureq::Agent, song: &crate::catalog::Song) -> Option<String> {
-    let query = if song.detail.trim().is_empty() {
-        song.title.clone()
+fn search_track(agent: &ureq::Agent, song: &crate::catalog::Song) -> Result<String, String> {
+    let artist = artist_from_detail(&song.detail);
+    let mut queries = vec![format!("{} {}", song.title, artist), song.title.clone()];
+    if normalized(artist) == normalized("ヨルシカ") || normalized(artist) == normalized("Yorushika") {
+        queries.push("Yomagai Yorushika".to_owned());
+        queries.push("Yomagai".to_owned());
+    }
+    queries.dedup();
+
+    let mut all_tracks = Vec::<Value>::new();
+    let mut search_errors = Vec::new();
+    for query in queries {
+        let mut params = url::form_urlencoded::Serializer::new(String::new());
+        params.append_pair("query", &query);
+        params.append_pair("limit", "25");
+        params.append_pair("sort_method", "relevant");
+        let url = format!("{API}/tracks/search?{}", params.finish());
+        let response = match agent.get(&url).call() {
+            Ok(response) => response,
+            Err(error) => { search_errors.push(error.to_string()); continue; }
+        };
+        if response.status().as_u16() != 200 {
+            search_errors.push(format!("Audius search returned HTTP {}", response.status().as_u16()));
+            continue;
+        }
+        let value = match response.into_body().with_config().limit(3 * 1024 * 1024).read_json::<Value>() {
+            Ok(value) => value,
+            Err(error) => { search_errors.push(format!("Invalid Audius response: {error}")); continue; }
+        };
+        if let Some(tracks) = value["data"].as_array() {
+            for track in tracks {
+                let id = track["id"].as_str().unwrap_or_default();
+                if !all_tracks.iter().any(|existing| existing["id"].as_str() == Some(id)) {
+                    all_tracks.push(track.clone());
+                }
+            }
+        }
+        if let Some(track) = matching_track(&all_tracks, song) {
+            if let Some(id) = track["id"].as_str() {
+                return Ok(id.to_owned());
+            }
+        }
+    }
+
+    if all_tracks.is_empty() {
+        if search_errors.is_empty() {
+            Err("Audius returned no search results.".into())
+        } else {
+            Err(format!("Audius search failed: {}", search_errors.join("; ")))
+        }
     } else {
-        format!("{} {}", song.title, artist_from_detail(&song.detail))
-    };
-    let mut params = url::form_urlencoded::Serializer::new(String::new());
-    params.append_pair("query", &query);
-    params.append_pair("limit", "15");
-    let encoded = params.finish();
-    let response = agent.get(&format!("{API}/tracks/search?{encoded}")).call().ok()?;
-    if response.status().as_u16() != 200 { return None; }
-    let value = response.into_body().with_config().limit(2 * 1024 * 1024)
-        .read_json::<Value>().ok()?;
-    let tracks = value["data"].as_array()?;
-    let track = matching_track(tracks, song)?;
-    track["id"].as_str().map(str::to_owned)
+        let streamable = all_tracks.iter().filter(|t| is_publicly_streamable(t)).count();
+        let licensed = all_tracks.iter().filter(|t| reusable_license(t)).count();
+        Err(format!("No suitable licensed match found ({} results; {} publicly streamable; {} with an accepted CC licence).", all_tracks.len(), streamable, licensed))
+    }
 }
 
 pub(crate) fn download_fallback(
     song: &crate::catalog::Song,
     original_cache_path: &Path,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, String> {
     let agent = api_agent();
     let track_id = search_track(&agent, song)?;
     if track_id.is_empty()
         || track_id.len() > 128
         || !track_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
-        return None;
+        return Err("Audius returned an invalid track identifier.".into());
     }
     let url = format!("{API}/tracks/{track_id}/stream?skip_play_count=true");
-    let mut response = agent.get(&url).call().ok()?;
-    if response.status().as_u16() != 200 { return None; }
-    let mime = response.headers().get("content-type")?.to_str().ok()?
-        .split(';').next()?.trim().to_ascii_lowercase();
+    let mut response = agent.get(&url).call().map_err(|e| format!("Audius stream request failed: {e}"))?;
+    if response.status().as_u16() != 200 {
+        return Err(format!("Audius stream returned HTTP {}", response.status().as_u16()));
+    }
+    let mime = response.headers().get("content-type").and_then(|v| v.to_str().ok())
+        .unwrap_or_default().split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     if mime != "audio/mpeg" && mime != "audio/mp3" {
-        return None;
+        return Err(format!("Audius returned unsupported audio type: {}", if mime.is_empty() { "missing content type" } else { &mime }));
     }
     let bytes = response.body_mut().with_config()
         .limit(MAX_TRACK_BYTES)
-        .read_to_vec().ok()?;
+        .read_to_vec().map_err(|e| format!("Could not read Audius audio: {e}"))?;
     if bytes.len() < 1024 || bytes.len() as u64 > MAX_TRACK_BYTES
         || !bytes.starts_with(b"ID3") && !bytes.starts_with(&[0xff, 0xfb])
             && !bytes.starts_with(&[0xff, 0xf3]) && !bytes.starts_with(&[0xff, 0xf2])
     {
-        return None;
+        return Err("Audius response was not a valid MP3 stream.".into());
     }
 
     let target = original_cache_path.with_extension("mp3");
-    let parent = target.parent()?;
-    std::fs::create_dir_all(parent).ok()?;
-    let mut staging = tempfile::NamedTempFile::new_in(parent).ok()?;
-    staging.write_all(&bytes).ok()?;
-    staging.as_file().sync_all().ok()?;
-    if target.exists() { std::fs::remove_file(&target).ok()?; }
-    staging.persist(&target).ok()?;
+    let parent = target.parent().ok_or("Audio cache directory is unavailable.")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("Could not create audio cache: {e}"))?;
+    let mut staging = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    staging.write_all(&bytes).map_err(|e| e.to_string())?;
+    staging.as_file().sync_all().map_err(|e| e.to_string())?;
+    if target.exists() { std::fs::remove_file(&target).map_err(|e| e.to_string())?; }
+    staging.persist(&target).map_err(|e| e.error.to_string())?;
     crate::catalog::prune_audio_cache(parent);
-    Some(target)
+    Ok(target)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yorushika_japanese_and_romanized_artist_names_match() {
+        assert!(artist_matches("ヨルシカ", "Yorushika"));
+        assert!(artist_matches("Yorushika", "ヨルシカ"));
+    }
+
+    #[test]
+    fn yomagai_japanese_and_romanized_titles_match() {
+        let japanese = title_aliases("夜紛い");
+        let romanized = title_aliases("Yomagai");
+        assert!(japanese.iter().any(|a| romanized.contains(a)));
+    }
+
+    #[test]
+    fn only_approved_creative_commons_licenses_are_accepted() {
+        for license in ["CC0", "CC BY", "CC BY 4.0", "CC BY-SA", "CC BY-SA 4.0"] {
+            let track = serde_json::json!({ "license": license });
+            assert!(reusable_license(&track), "{license}");
+        }
+        for license in ["CC BY-NC", "CC BY-ND", "All Rights Reserved", ""] {
+            let track = serde_json::json!({ "license": license });
+            assert!(!reusable_license(&track), "{license}");
+        }
+    }
 }

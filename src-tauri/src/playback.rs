@@ -935,9 +935,12 @@ impl Player {
                 return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
             }
             if let Some(error) = native_failure {
-                if let Some(fallback_path) = crate::catalog::download_audius_for_premium_restriction(
-                    song, path, error,
-                ) {
+                if crate::catalog::is_music_premium_restriction(error) {
+                    let fallback_path = crate::catalog::download_audius_for_premium_restriction(
+                        song, path, error,
+                    ).map_err(|fallback_error| format!(
+                        "YouTube Music Premium restriction; Audius fallback failed: {fallback_error}"
+                    ))?;
                     return self.open_disk_path(
                         &fallback_path, position, mpv.as_deref(), helper.as_deref(),
                     );

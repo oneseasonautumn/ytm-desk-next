@@ -1159,12 +1159,10 @@ pub(crate) fn download_audius_for_premium_restriction(
     song: &Song,
     cache_path: &std::path::Path,
     native_error: &str,
-) -> Option<PathBuf> {
-    // The native stream can report this restriction after the initial session
-    // has already been opened. In that path, yt-dlp is never called again, so
-    // the error must be passed directly to the fallback decision.
+) -> Result<PathBuf, String> {
+    // Only an explicit Music Premium restriction may select an alternate source.
     if !is_music_premium_restriction(native_error) {
-        return None;
+        return Err("The native error is not a Music Premium restriction.".into());
     }
     crate::audius::download_fallback(song, cache_path)
 }
@@ -1203,8 +1201,12 @@ pub(crate) fn download_with_audius_fallback(
     match download_for_playback(app, &song.id, direct_url) {
         Ok(path) => Ok(path),
         Err(error) => {
+            if is_music_premium_restriction(&error) {
+                return crate::audius::download_fallback(song, cache_path)
+                    .map_err(|fallback_error| format!("{error} · Audius fallback failed: {fallback_error}"));
+            }
             if transient_youtube_failure(&error) {
-                if let Some(fallback_path) = crate::audius::download_fallback(song, cache_path) {
+                if let Ok(fallback_path) = crate::audius::download_fallback(song, cache_path) {
                     return Ok(fallback_path);
                 }
             }
