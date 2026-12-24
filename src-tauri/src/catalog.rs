@@ -1177,6 +1177,25 @@ fn transient_youtube_failure(error: &str) -> bool {
         .iter().any(|marker| value.contains(marker))
 }
 
+pub(crate) fn download_with_audius_fallback(
+    app: &AppHandle,
+    song: &Song,
+    cache_path: &std::path::Path,
+    direct_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    match download_for_playback(app, &song.id, direct_url) {
+        Ok(path) => Ok(path),
+        Err(error) => {
+            if transient_youtube_failure(&error) {
+                if let Some(fallback_path) = crate::audius::download_fallback(song, cache_path) {
+                    return Ok(fallback_path);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 fn prepare_playback(
     app: &AppHandle,
     song: &Song,
@@ -1217,16 +1236,9 @@ fn prepare_playback(
         .as_ref()
         .filter(|s| !s.is_hls && !s.is_opus)
         .map(|s| s.url.as_str());
-    match download_for_playback(app, id, direct_url) {
-        Ok(_) => Ok((None, path.to_path_buf())),
-        Err(error) => {
-            if transient_youtube_failure(&error) {
-                if let Some(fallback_path) = crate::audius::download_fallback(song, path) {
-                    return Ok((None, fallback_path));
-                }
-            }
-            Err(error)
-        }
+    match download_with_audius_fallback(app, song, path, direct_url) {
+        Ok(downloaded_path) => Ok((None, downloaded_path)),
+        Err(error) => Err(error),
     }
 }
 

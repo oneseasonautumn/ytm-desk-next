@@ -996,7 +996,12 @@ impl Player {
                 .as_ref()
                 .filter(|s| !s.is_hls && !s.is_opus)
                 .map(|s| s.url.as_str());
-            let dl_path = crate::catalog::download_for_playback(app, &song.id, dl_url)?;
+            // A stream may fail after the initial session was created (for example,
+            // when YouTube later reports a Music Premium restriction). Route this
+            // retry through the same Audius fallback used during initial preparation.
+            let dl_path = crate::catalog::download_with_audius_fallback(
+                app, song, path, dl_url,
+            )?;
             return self.open_disk_path(&dl_path, position, mpv.as_deref(), helper.as_deref());
         }
         Err("音频来源不可用".into())
