@@ -1238,17 +1238,68 @@ fn youtube_alternative_ids(
     Ok(ranked.into_iter().map(|(_, id)| id).collect())
 }
 
+fn youtube_binding_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("youtube-fallback-bindings.json"))
+}
+
+fn load_youtube_binding(app: &AppHandle, song_id: &str) -> Option<String> {
+    let path = youtube_binding_file(app).ok()?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    let bindings: HashMap<String, String> = serde_json::from_str(&contents).ok()?;
+    bindings.get(song_id).filter(|id| valid_id(id)).cloned()
+}
+
+fn save_youtube_binding(app: &AppHandle, song_id: &str, video_id: &str) -> Result<(), String> {
+    if !valid_id(song_id) || !valid_id(video_id) {
+        return Err("Invalid YouTube fallback binding".to_owned());
+    }
+    let path = youtube_binding_file(app)?;
+    let mut bindings: HashMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    bindings.insert(song_id.to_owned(), video_id.to_owned());
+    let json = serde_json::to_vec_pretty(&bindings).map_err(|e| e.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, &path).or_else(|_| {
+        std::fs::copy(&temp, &path).map(|_| ())?;
+        std::fs::remove_file(&temp)
+    }).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn download_youtube_alternative(
     app: &AppHandle,
     song: &Song,
 ) -> Result<PathBuf, String> {
-    let candidates = youtube_alternative_ids(app, song)?;
     let cache = app.state::<OnlineCache>();
     let tools = audio_tools(app)?;
+
+    // A successful alternative is remembered locally for this app installation.
+    // Reuse that exact video on later plays instead of searching every time.
+    if let Some(bound_id) = load_youtube_binding(app, &song.id) {
+        match prepare_song(&cache, tools.clone(), &bound_id, None) {
+            Ok(path) => return Ok(path),
+            Err(_) => {
+                // The bound upload may have been removed or become unavailable.
+                // Fall through to discovery and replace the stale binding on success.
+            }
+        }
+    }
+
+    let candidates = youtube_alternative_ids(app, song)?;
     let mut failures = Vec::new();
     for alternative_id in candidates.into_iter().take(12) {
         match prepare_song(&cache, tools.clone(), &alternative_id, None) {
-            Ok(path) => return Ok(path),
+            Ok(path) => {
+                // Binding persistence is best-effort; playback should still work
+                // if the local settings directory is temporarily unwritable.
+                let _ = save_youtube_binding(app, &song.id, &alternative_id);
+                return Ok(path);
+            }
             Err(error) => failures.push(format!("{alternative_id}: {error}")),
         }
     }
