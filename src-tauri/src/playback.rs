@@ -60,7 +60,7 @@ pub(crate) struct Snapshot {
     ended: bool,
     transport: &'static str,
     pub(crate) speed: f32,
-    audio_effects: AudioEffects,
+    pub(crate) audio_effects: AudioEffects,
     equalizer: Equalizer,
     has_next: bool,
     pub(crate) volume: f32,
@@ -536,7 +536,7 @@ struct Player {
     priority: Vec<usize>,
     appended: Vec<usize>,
     history: Vec<usize>,
-    audio_effects: AudioEffects,
+    pub(crate) audio_effects: AudioEffects,
     audio_output: crate::resume::AudioOutputConfig,
     online: std::collections::HashMap<PathBuf, crate::catalog::Song>,
     index: Option<usize>,
@@ -787,11 +787,11 @@ impl Player {
         match prepared {
             Some(session) if session.paused => {
                 if self.activate_native(session).is_err() {
-                    self.open_track(&path, position, true, true, None)?;
+                    self.open_track(&path, position, true, true)?;
                 }
             }
             Some(session) => self.activate_native(session)?,
-            None => self.open_track(&path, position, true, true, None)?,
+            None => self.open_track(&path, position, true, true)?,
         }
         self.resume_at = None;
         self.lyrics = read_lyrics(&path);
@@ -908,7 +908,6 @@ impl Player {
         position: f64,
         allow_native: bool,
         allow_stream: bool,
-        native_failure: Option<&str>,
     ) -> Result<(), String> {
         let helper = self
             .app
@@ -934,18 +933,8 @@ impl Player {
             if crate::desktop_settings::is_offline_mode(app) {
                 return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
             }
-            if let Some(error) = native_failure {
-                let fallback_path = crate::catalog::download_youtube_alternative(
-                    app, song,
-                ).map_err(|fallback_error| format!(
-                    "YouTube stream failed ({error}); alternative-video fallback failed: {fallback_error}"
-                ))?;
-                return self.open_disk_path(
-                    &fallback_path, position, mpv.as_deref(), helper.as_deref(),
-                );
-            }
             let stream = crate::catalog::resolved_audio(app, &song.id);
-            if allow_stream {
+            if allow_stream && (mpv.is_some() || helper.is_some()) {
                 if let Some(resolved) = &stream {
                     if mpv.is_some()
                         && self.outgoing.is_none()
@@ -1007,11 +996,10 @@ impl Player {
                 .as_ref()
                 .filter(|s| !s.is_hls && !s.is_opus)
                 .map(|s| s.url.as_str());
-            // If the original YouTube stream fails after opening, retry with a
-            // separately discovered public YouTube upload while preserving metadata.
-            let dl_path = crate::catalog::download_with_youtube_fallback(
-                app, song, path, dl_url,
-            )?;
+            // Keep the original Song in the queue and metadata map. The alternative
+            // audio file is only the playback source, and its ID is locally bound
+            // to this original song for subsequent plays.
+            let dl_path = crate::catalog::download_with_youtube_fallback(app, song, dl_url)?;
             return self.open_disk_path(&dl_path, position, mpv.as_deref(), helper.as_deref());
         }
         Err("音频来源不可用".into())
@@ -1195,7 +1183,7 @@ impl Player {
                         return;
                     };
                     self.error = self
-                        .open_track(&path, position, was_stream, false, Some(&native_error))
+                        .open_track(&path, position, was_stream, false)
                         .err()
                         .map(|message| format!("{native_error} · {message}"));
                     if was_paused && self.error.is_none() {
