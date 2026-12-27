@@ -217,10 +217,10 @@
       const useFresh = fresh || oneTimeGuest;
       message = embedded
         ? (oneTimeGuest
-            ? '游客单次登录：请在弹出的窗口中登录临时账号，等待歌单出现后点击「完成并返回」（将于午夜 12:00 自动退出）。'
+            ? '游客单次登录：请在弹出的窗口中登录临时账号，登录成功后将自动同步并返回（将于午夜 12:00 自动退出）。'
             : useFresh
-              ? '在弹出的窗口中选择另一个 Google 账号登录 YouTube Music，等待歌单出现后点击「完成并返回」。'
-              : '在弹出的账号窗口中登录 YouTube Music，等待歌单出现后点击「完成并返回」。')
+              ? '请在弹出的窗口中选择另一个 Google 账号，登录成功后将自动同步并返回。'
+              : '请在弹出的窗口中登录 YouTube Music，登录成功后将自动同步并返回。')
         : '请在已安装扩展的浏览器音乐库页面点击扩展，选择「将本页同步到桌面端」。';
       const rows = await invoke<Item[]>(
         embedded ? (useFresh ? 'account_switch' : 'mobile_library') : 'browser_library',

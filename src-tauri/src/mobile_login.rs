@@ -42,7 +42,7 @@ pub async fn mobile_library(
         login.clone()
     };
     let mut builder = WebviewWindowBuilder::new(&app, "music-account", WebviewUrl::External(initial_url))
-        .title("YTM Desk · 登录后在音乐库点击「完成并返回」")
+        .title("YTM Desk · 登录 YouTube Music（登录后自动同步）")
         .inner_size(900., 700.)
         .data_directory(
             app.path()
@@ -74,12 +74,41 @@ pub async fn mobile_library(
         r#"(()=>{{
         if(location.origin!=='https://music.youtube.com')return null;
         if(!document.body)return null;
+        const collectNow=()=>{{
+            const rows=({collect})({expected});
+            const img=document.querySelector('ytmusic-nav-bar ytmusic-settings-button img#img, ytmusic-masthead ytmusic-settings-button img, #avatar-btn img#img, ytmusic-settings-button img');
+            const avatar=img?.src&&/^https:\/\//i.test(img.src)?img.src:'';
+            const name=(window.ytcfg?.get?.('ACCOUNT_NAME')||'').trim();
+            const loggedIn=window.ytcfg?.get?.('LOGGED_IN')===true||Boolean(avatar)||Boolean(name);
+            return {{rows,profile:{{name,avatar}},loggedIn}};
+        }};
         let button=document.getElementById('desk-finish-library');
         if(!button){{
-            button=document.createElement('button');button.id='desk-finish-library';button.textContent='完成并返回 YTM Desk';
-            button.style.cssText='position:fixed;z-index:2147483647;bottom:92px;right:24px;background:#cbbfff;color:#211b30;border:0;border-radius:18px;padding:12px 20px;font:600 16px sans-serif;cursor:pointer';
+            button=document.createElement('button');button.id='desk-finish-library';button.textContent='等待登录完成后自动同步…';
+            button.style.cssText='position:fixed;z-index:2147483647;bottom:92px;right:24px;background:#cbbfff;color:#211b30;border:0;border-radius:18px;padding:12px 20px;font:600 15px sans-serif;cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0,.35)';
             document.body.append(button);
-            button.onclick=()=>{{try{{const rows=({collect})({expected});const img=document.querySelector('ytmusic-nav-bar ytmusic-settings-button img#img, ytmusic-masthead ytmusic-settings-button img, #avatar-btn img#img, ytmusic-settings-button img');const avatar=img?.src&&/^https:\/\//i.test(img.src)?img.src:'';const name=(window.ytcfg?.get?.('ACCOUNT_NAME')||'').trim();if(rows.length)button.dataset.rows=JSON.stringify({{rows,profile:{{name,avatar}}}});else button.textContent='请等待页面加载，或确认歌单有内容后重试';}}catch(e){{button.textContent=e.message}}}};
+            button.onclick=()=>{{try{{const data=collectNow();if(data.rows.length||data.loggedIn)button.dataset.rows=JSON.stringify({{rows:data.rows,profile:data.profile}});else button.textContent='请先完成 Google 登录，登录后将自动同步';}}catch(e){{button.textContent=e.message}}}};
+        }}
+        if(!button.dataset.rows){{
+            try{{
+                const data=collectNow();
+                if(data.loggedIn){{
+                    const now=Date.now();
+                    if(!window.__deskAutoLoginAt)window.__deskAutoLoginAt=now;
+                    if(data.rows.length>0){{
+                        if(!window.__deskRowsFoundAt)window.__deskRowsFoundAt=now;
+                        button.textContent='登录成功，正在自动同步（'+data.rows.length+' 项）…';
+                        if(now-window.__deskRowsFoundAt>=900){{
+                            button.dataset.rows=JSON.stringify({{rows:data.rows,profile:data.profile}});
+                        }}
+                    }}else{{
+                        button.textContent='已登录，正在读取歌单…';
+                        if(now-window.__deskAutoLoginAt>=4500){{
+                            button.dataset.rows=JSON.stringify({{rows:[],profile:data.profile}});
+                        }}
+                    }}
+                }}
+            }}catch(_e){{}}
         }}
         return button.dataset.rows?JSON.parse(button.dataset.rows):null;
     }})()"#,
