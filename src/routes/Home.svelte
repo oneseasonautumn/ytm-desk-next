@@ -77,6 +77,7 @@
     onCancelDownload,
     onOpenOfflineLibrary,
     accountProfile = { name: '', avatar: '' },
+    guestMode = false,
     translate: t = (s: string) => s,
   }: {
     history: Entry[];
@@ -102,6 +103,7 @@
     onCancelDownload?: () => void;
     onOpenOfflineLibrary?: () => void;
     accountProfile?: { name: string; avatar: string };
+    guestMode?: boolean;
     translate?: Translate;
   } = $props();
 
@@ -114,7 +116,14 @@
     homeStatus = $state('');
   let preferAccount = $state(false),
     showGuest = $state(false);
-  const guestFeed = $derived(!preferAccount || showGuest);
+  const guestFeed = $derived(guestMode || !preferAccount || showGuest);
+  let lastGuestMode = false;
+  $effect(() => {
+    if (guestMode && !lastGuestMode) {
+      void reloadGuestShelves();
+    }
+    lastGuestMode = guestMode;
+  });
   let requestId = 0;
 
   // User greeting & nickname
@@ -1773,6 +1782,7 @@
           >
             <RefreshCw size={17} />
           </button>
+          {#if !guestMode}
           <button
             class="pill-subtle"
             aria-pressed={showGuest}
@@ -1780,6 +1790,7 @@
           >
             {t(showGuest ? '账号推荐' : '游客推荐')}
           </button>
+          {/if}
         {/if}
       </div>
     </div>
@@ -1908,8 +1919,12 @@
       </div>
     {/if}
 
-    {#if showGuest}<p class="status-note">{t('正在浏览游客推荐')}</p>{/if}
-    {#if homeStatus && !showGuest}<p class="status-note" role="status">{t(homeStatus)}</p>{/if}
+    {#if guestMode}
+      <p class="status-note">{t('游客模式已开启：当前展示公共推荐，不记录听歌与搜索历史')}</p>
+    {:else if showGuest}
+      <p class="status-note">{t('正在浏览游客推荐')}</p>
+    {/if}
+    {#if homeStatus && !showGuest && !guestMode}<p class="status-note" role="status">{t(homeStatus)}</p>{/if}
 
     <!-- Mixed for You Full Grid View -->
     {#if mixesViewOpen}

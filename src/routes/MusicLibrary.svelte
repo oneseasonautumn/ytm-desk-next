@@ -19,9 +19,9 @@
   type Tab = 'playlists' | 'favorites' | 'history' | 'recap' | 'offline' | 'local' | 'stats';
   type Listening = {song:Item; last:number; count:number; year:number; annual:number};
   type LocalPlaylist = {id:string; name:string; tracks:Item[]};
-  let {history,favorites,downloads,busy,downloading,smart,onsmart,onplay,onaccount,currentSong,jump,onqueue,ondownload,onfavorite,onlocal,onopenartist,onback,isOffline = false,isWeakNetwork = false,downloadedIds,batchProgress = null,onCancelDownload,tab = $bindable('playlists'),localId = $bindable(''),selection = $bindable<Item | null>(null),translate: t = (s: string) => s}:{
+  let {history,favorites,downloads,busy,downloading,smart,smartMaxTracks = 100,smartRunning = false,onRunSmartNow,onsmart,onplay,onaccount,currentSong,jump,onqueue,ondownload,onfavorite,onlocal,onopenartist,onback,isOffline = false,isWeakNetwork = false,downloadedIds,batchProgress = null,onCancelDownload,tab = $bindable('playlists'),localId = $bindable(''),selection = $bindable<Item | null>(null),translate: t = (s: string) => s}:{
     history:Listening[]; favorites:Item[]; downloads:Item[]; busy:boolean; downloading:boolean;
-    smart:boolean; onsmart:(value:boolean)=>void; onplay:(song:Item)=>void; onaccount:()=>void;
+    smart:boolean; smartMaxTracks?:number; smartRunning?:boolean; onRunSmartNow?:()=>void; onsmart:(value:boolean)=>void; onplay:(song:Item)=>void; onaccount:()=>void;
     currentSong?:Item|null; jump:boolean; tab?:Tab; localId?:string; selection?:Item|null; onfavorite:(song:Item)=>void;
     onqueue:(songs:Item[], mode:'play'|'next'|'append', index?:number, shuffle?:boolean)=>void;
     ondownload:(songs:Item[])=>void;
@@ -420,8 +420,15 @@
       <h2>{t('账号歌单')}</h2>
     {/if}
     {#if tab==='offline'}
-      <label class="smart-check"><input type="checkbox" checked={smart} onchange={e=>onsmart(e.currentTarget.checked)}/> {t('智能下载')}</label>
-      <p>{t('应用打开时自动保存播放过两次的歌曲，最多 25 首。')}</p>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <label class="smart-check"><input type="checkbox" checked={smart} onchange={e=>onsmart(e.currentTarget.checked)}/> {t('智能下载')}</label>
+        {#if smart && onRunSmartNow}
+          <button class="lib-pill-btn" disabled={smartRunning || isOffline} onclick={onRunSmartNow}>
+            {t(smartRunning ? '正在智能下载…' : '立即执行智能下载')}
+          </button>
+        {/if}
+      </div>
+      <p>{t(`网络良好时自动缓存常听与收藏歌曲，上限 ${smartMaxTracks} 首（2 GiB），弱网与离线时自动暂停。`)}</p>
     {/if}
     {#if remote.length}
       <div class="lib-grid">

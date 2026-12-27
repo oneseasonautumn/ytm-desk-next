@@ -29,7 +29,7 @@
   import { getVersion } from '@tauri-apps/api/app';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { open } from '@tauri-apps/plugin-dialog';
-  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume1, Volume2, VolumeX, Wifi, WifiOff, X } from '@lucide/svelte';
+  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, EyeOff, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume1, Volume2, VolumeX, Wifi, WifiOff, X } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
 
   type Snapshot = {
@@ -781,9 +781,139 @@
   let toastMessage = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let userAliasLabel = $state('');
+  const GUEST_MODE_KEY = 'ytm-guest-mode';
+  const GUEST_LOGIN_KEY = 'ytm-guest-one-time-login';
+  const GUEST_EXPIRES_KEY = 'ytm-guest-expires-at';
+
+  function nextLocalMidnightMs(now = new Date()): number {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0).getTime();
+  }
+
+  function readGuestExpiresAt(): number | null {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = Number(localStorage.getItem(GUEST_EXPIRES_KEY));
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+
   let accountSignedIn = $state(false);
   let accountExpired = $state(false);
   let dismissedExpiredBanner = $state(false);
+  let guestMode = $state(
+    typeof localStorage !== 'undefined' && localStorage.getItem(GUEST_MODE_KEY) === '1'
+  );
+  let guestOneTimeLogin = $state(
+    typeof localStorage !== 'undefined' && localStorage.getItem(GUEST_LOGIN_KEY) === '1'
+  );
+  let guestExpiresAt = $state<number | null>(readGuestExpiresAt());
+  let guestExpiring = false;
+
+  function persistGuestState(mode: boolean, oneTime: boolean, expiresAt: number | null) {
+    try {
+      if (mode) localStorage.setItem(GUEST_MODE_KEY, '1');
+      else localStorage.removeItem(GUEST_MODE_KEY);
+      if (oneTime) localStorage.setItem(GUEST_LOGIN_KEY, '1');
+      else localStorage.removeItem(GUEST_LOGIN_KEY);
+      if (expiresAt && (mode || oneTime)) localStorage.setItem(GUEST_EXPIRES_KEY, String(expiresAt));
+      else localStorage.removeItem(GUEST_EXPIRES_KEY);
+    } catch {}
+  }
+
+  async function expireGuestSession(reason: 'midnight' | 'manual') {
+    if (guestExpiring) return;
+    guestExpiring = true;
+    const wasOneTimeLogin = guestOneTimeLogin;
+    guestMode = false;
+    guestOneTimeLogin = false;
+    guestExpiresAt = null;
+    persistGuestState(false, false, null);
+    try {
+      if (wasOneTimeLogin) {
+        if (isTauri()) {
+          await invoke('account_logout').catch(() => {});
+        }
+        clearAccountLocalCaches();
+        clearTimeout(historySaveTimer);
+        history = [];
+        favorites = [];
+        sidebarPlaylists = [];
+        accountProfile = { name: '', avatar: '' };
+        accountSignedIn = false;
+        accountExpired = false;
+        homeComponent?.libraryChanged([], false);
+        window.dispatchEvent(new CustomEvent('ytm-account-reset'));
+        window.dispatchEvent(new CustomEvent('ytm-playlists-updated', { detail: [] }));
+        showToast(
+          reason === 'midnight'
+            ? t('游客单次登录已到午夜 12:00，已自动退出登录')
+            : t('已退出游客单次登录')
+        );
+      } else {
+        showToast(
+          reason === 'midnight'
+            ? t('已到午夜 12:00，游客模式已自动退出')
+            : t('已退出游客模式')
+        );
+      }
+    } finally {
+      guestExpiring = false;
+    }
+  }
+
+  function startGuestOneTimeLogin() {
+    const expiresAt = nextLocalMidnightMs();
+    guestMode = true;
+    guestOneTimeLogin = true;
+    guestExpiresAt = expiresAt;
+    persistGuestState(true, true, expiresAt);
+    showToast(t('已进入游客单次登录 · 将于午夜 12:00 自动退出'));
+  }
+
+  function setGuestMode(next: boolean, navigateHome = false) {
+    if (!next) {
+      if (!guestMode && !guestOneTimeLogin) {
+        if (navigateHome) goHome();
+        return;
+      }
+      void expireGuestSession('manual');
+      if (navigateHome) goHome();
+      return;
+    }
+    const expiresAt = guestExpiresAt && guestExpiresAt > Date.now() ? guestExpiresAt : nextLocalMidnightMs();
+    guestMode = true;
+    guestExpiresAt = expiresAt;
+    persistGuestState(true, guestOneTimeLogin, expiresAt);
+    showToast(t('已进入游客模式 · 单次会话将于午夜 12:00 自动退出'));
+    if (navigateHome) goHome();
+  }
+
+  $effect(() => {
+    if (!guestMode && !guestOneTimeLogin) return;
+    const deadline = guestExpiresAt ?? nextLocalMidnightMs();
+    if (guestExpiresAt !== deadline) {
+      guestExpiresAt = deadline;
+      persistGuestState(guestMode, guestOneTimeLogin, deadline);
+    }
+    const checkNow = () => {
+      if ((guestMode || guestOneTimeLogin) && Date.now() >= deadline) {
+        void expireGuestSession('midnight');
+      }
+    };
+    checkNow();
+    const delay = Math.min(2_147_483_000, Math.max(1000, deadline - Date.now() + 250));
+    const timer = window.setTimeout(checkNow, delay);
+    const interval = window.setInterval(checkNow, 60_000);
+    const onResume = () => {
+      if (document.visibilityState === 'visible') checkNow();
+    };
+    window.addEventListener('focus', checkNow);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+      window.removeEventListener('focus', checkNow);
+      document.removeEventListener('visibilitychange', onResume);
+    };
+  });
   function clearAccountLocalCaches() {
     try {
       localStorage.removeItem('browser-library:lists');
@@ -1457,7 +1587,7 @@
   function goHome(){homeComponent?.showFeed();view='home';}
   let historySaveTimer: ReturnType<typeof setTimeout> | undefined;
   function record(song:Song){
-    if (!historyEnabled) return;
+    if (!historyEnabled || guestMode) return;
     const year=new Date().getFullYear();
     const prev=history.find(h=>h.song.id===song.id);
     history=[{song,last:Date.now(),year,count:(prev?.count??0)+1,annual:(prev?.year===year?prev.annual:0)+1},...history.filter(h=>h.song.id!==song.id)].slice(0,1500);
@@ -1494,6 +1624,7 @@
     }
     if (
       syncAccountHistory &&
+      !guestMode &&
       isTauri() &&
       song &&
       next.playing &&
@@ -1504,7 +1635,7 @@
       ytmReportedTrack = song.id;
       void invoke<boolean>('report_ytm_playback', { videoId: song.id }).catch(() => {});
     }
-    if (historyEnabled) {
+    if (historyEnabled && !guestMode) {
       if (song && next.playing && (lastPlayed !== song.id || restarted || looped)) {
         record(song);
         listeningStats.start(song);
@@ -1774,6 +1905,13 @@
   });
   let highlightedSuggestion = $state(-1);
   let smart=$state(false), downloads=$state<Song[]>([]);
+  let smartMaxTracks = $state<number>(
+    typeof localStorage !== 'undefined' ? (Number(localStorage.getItem('smart-downloads-max')) || 100) : 100
+  );
+  let smartIncludeFavorites = $state<boolean>(
+    typeof localStorage !== 'undefined' ? localStorage.getItem('smart-downloads-favorites') !== '0' : true
+  );
+  let smartRunning = $state(false);
   const downloadedIds = $derived(new Set(downloads.map(s => s.id)));
   let downloadBusy=false;
   let downloading = $state(false);
@@ -3011,7 +3149,16 @@
   function setSmart(value:boolean){
     smart=value;
     try{localStorage.setItem('smart-downloads',value?'1':'0')}catch{}
-    if(value){attempted.clear();void saveFrequentlyPlayed()}
+    if(value){attempted.clear();void saveFrequentlyPlayed(false)}
+  }
+  function setSmartMaxTracks(value: number) {
+    const valid = [50, 100, 200, 500].includes(value) ? value : 100;
+    smartMaxTracks = valid;
+    try { localStorage.setItem('smart-downloads-max', String(valid)); } catch {}
+  }
+  function setSmartIncludeFavorites(value: boolean) {
+    smartIncludeFavorites = value;
+    try { localStorage.setItem('smart-downloads-favorites', value ? '1' : '0'); } catch {}
   }
   async function cancelOfflineDownload() {
     cancelBatch = true;
@@ -3099,24 +3246,89 @@
   }
   function downloadCurrent() { if (playback.currentSong) void downloadCollection([playback.currentSong]); }
 
-  async function saveFrequentlyPlayed(){
-    if(!smart||downloadBusy)return;
+  async function saveFrequentlyPlayed(manual = false){
+    if ((!smart && !manual) || downloadBusy || smartRunning) return;
+    if (isOffline) {
+      if (manual) showToast(t('当前处于离线模式，无法执行智能下载'));
+      return;
+    }
+    if (isWeakNetwork && !manual) return;
+    if (guestMode && !manual) return;
+    if (manual) attempted.clear();
+    const maxCap = Math.max(25, Math.min(500, smartMaxTracks || 100));
+    if (downloads.length >= maxCap) {
+      if (manual) showToast(t('已达到智能下载上限（%s 首）').replace('%s', String(maxCap)));
+      return;
+    }
     try {
       const stats = await invoke<StorageBreakdown>('storage_breakdown');
-      if (stats.offlineBytes >= 1024 * 1024 * 1024) return; // 1 GiB cap matching Li Music
-    } catch {
-      if (downloads.length >= 25) return;
+      if (stats.offlineBytes >= 2 * 1024 * 1024 * 1024) {
+        if (manual) showToast(t('离线缓存已达到 2 GiB 上限'));
+        return;
+      }
+    } catch {}
+    const existing = new Set(downloads.map(s => s.id));
+    const candidates: Song[] = [];
+    const seen = new Set<string>();
+    const pushCandidate = (song: Song) => {
+      if (!song?.id || existing.has(song.id) || attempted.has(song.id) || seen.has(song.id)) return;
+      seen.add(song.id);
+      candidates.push(song);
+    };
+    if (smartIncludeFavorites) {
+      for (const fav of favorites) pushCandidate(fav);
     }
-    const track=[...history].sort((a,b)=>b.count-a.count).find(h=>h.count>=2&&!attempted.has(h.song.id)&&!downloads.some(s=>s.id===h.song.id));
-    if(!track)return;
-    attempted.add(track.song.id);downloadBusy=true;
-    try{
-      await invoke('save_offline_song',{id:track.song.id});
-      downloads=[...downloads,track.song];
-      localStorage.setItem('offline-songs',JSON.stringify(downloads));
-    }catch{/* Retry in a future session. */}
-    finally{downloadBusy=false}
+    const weekAgo = Date.now() - 7 * 86_400_000;
+    const rankedHistory = [...history].sort((a, b) => {
+      const scoreA = a.count * 2 + (a.last >= weekAgo ? 3 : 0);
+      const scoreB = b.count * 2 + (b.last >= weekAgo ? 3 : 0);
+      return scoreB - scoreA;
+    });
+    for (const entry of rankedHistory) {
+      if (entry.count >= 2 || manual) pushCandidate(entry.song);
+    }
+    const batchLimit = Math.min(manual ? 12 : 4, Math.max(0, maxCap - downloads.length));
+    const batch = candidates.slice(0, batchLimit);
+    if (!batch.length) {
+      if (manual) showToast(t('当前常听与收藏歌曲均已离线缓存'));
+      return;
+    }
+    downloadBusy = true;
+    smartRunning = true;
+    let saved = 0;
+    try {
+      for (const song of batch) {
+        if ((!smart && !manual) || isOffline || (isWeakNetwork && !manual)) break;
+        attempted.add(song.id);
+        try {
+          await invoke('save_offline_song', { id: song.id });
+          downloads = [...downloads, song];
+          try { localStorage.setItem('offline-songs', JSON.stringify(downloads)); } catch {}
+          saved++;
+        } catch {/* Retry in a future session. */}
+      }
+      if (manual) {
+        showToast(
+          saved > 0
+            ? t('智能下载完成：新增 %s 首离线歌曲').replace('%s', String(saved))
+            : t('本次未新增离线歌曲，请稍后重试')
+        );
+      }
+    } finally {
+      downloadBusy = false;
+      smartRunning = false;
+    }
   }
+
+  $effect(() => {
+    if (!smart || !isTauri()) return;
+    const bootTimer = window.setTimeout(() => { void saveFrequentlyPlayed(false); }, 45_000);
+    const periodic = window.setInterval(() => { void saveFrequentlyPlayed(false); }, 6 * 3600_000);
+    return () => {
+      window.clearTimeout(bootTimer);
+      window.clearInterval(periodic);
+    };
+  });
   $effect(() => {
     let lastDay = '';
     const checkAlarm = () => {
@@ -3329,7 +3541,7 @@
     searchContinuations = {};
     results = [];
     searchCategories = { song: [], video: [], album: [], artist: [], playlist: [], podcast: [] };
-    if (!fromNavRestore) {
+    if (!fromNavRestore && !guestMode) {
       saveSearchHistory([term, ...searchHistory.filter(x => x.toLowerCase() !== term.toLowerCase())]);
     }
     if (searchScope !== 'online') {
@@ -3978,7 +4190,7 @@
       <button aria-current={view === 'recap' ? 'page' : undefined} onclick={() => (view = 'recap')}><BarChart3 size={20}/><span>{t('听歌统计')}</span></button>
       <button onclick={() => (playlistToolsOpen = true)}><Link2 size={20}/><span>{t('歌单导入与体检')}</span></button>
     </nav>
-    {#if sidebarPlaylists.length}
+    {#if sidebarPlaylists.length && (!guestMode || guestOneTimeLogin)}
       <div class="nav-playlists" aria-label={t('我的歌单')}>
         <small class="nav-playlists-title">{t('我的歌单')}</small>
         <div class="nav-playlists-list">
@@ -4099,19 +4311,41 @@
             </button>
           </div>
         {/if}
-        <button class="account-button profile-pill" onclick={openAccount} title={t('YouTube Music 账号与同步')}>
-          {#if accountProfile.avatar}
+        {#if guestMode || guestOneTimeLogin}
+          <div class="guest-status-pill" role="status" aria-live="polite" title={t(guestOneTimeLogin ? '游客单次登录：将于午夜 12:00 自动退出登录并清理临时缓存' : '游客模式已开启：单次会话将于午夜 12:00 自动退出')}>
+            <EyeOff size={14} />
+            <span>{t(guestOneTimeLogin ? '游客单次登录 · 00:00 退出' : '游客模式 · 00:00 退出')}</span>
+            <button type="button" class="offline-pill-btn ghost" onclick={() => setGuestMode(false)}>
+              {t(guestOneTimeLogin ? '立即退出' : '退出游客')}
+            </button>
+          </div>
+        {/if}
+        <button class="account-button profile-pill" onclick={openAccount} title={t(guestOneTimeLogin ? '当前为游客单次登录（午夜 12:00 自动退出）' : guestMode ? '当前处于游客模式（点击管理账号或退出游客）' : 'YouTube Music 账号与同步')}>
+          {#if guestMode && !guestOneTimeLogin}
+            <EyeOff size={16}/>
+          {:else if accountProfile.avatar}
             <span class="profile-mini-art"><img src={accountProfile.avatar} alt="" referrerpolicy="no-referrer" /></span>
           {:else}
             <UserRound size={16}/>
           {/if}
-          <span>{userAliasLabel || (/(?:打开头像菜单|開啟頭像選單|account menu|open avatar)/i.test(accountProfile.name) ? '' : accountProfile.name) || t('账号')}</span>
+          <span>{guestMode && !guestOneTimeLogin ? t('游客模式') : (userAliasLabel || (/(?:打开头像菜单|開啟頭像選單|account menu|open avatar)/i.test(accountProfile.name) ? '' : accountProfile.name) || t(guestOneTimeLogin ? '游客账号' : '账号'))}</span>
           <ChevronDown size={14} />
         </button>
 
         <span class="top-divider" aria-hidden="true"></span>
 
         <div class="top-utility-wrap">
+          <button
+            class="icon util-btn"
+            class:has-dot={guestMode}
+            aria-pressed={guestMode}
+            title={t(guestMode ? '退出游客模式' : '切换游客模式（不记录听歌与搜索历史）')}
+            aria-label={t('游客模式')}
+            onclick={() => setGuestMode(!guestMode)}
+          >
+            <EyeOff size={17} />
+            {#if guestMode}<i class="util-dot active" aria-hidden="true"></i>{/if}
+          </button>
           <button
             class="icon util-btn"
             class:has-dot={isOffline}
@@ -4296,8 +4530,8 @@
       style:--panel-width={panelOpen ? `${sidebarWidth}px` : null}
     >
       <section class="library" aria-label="音乐浏览">
-        {#if accountOpened}<div class="home-pane" hidden={view !== 'account'}>{#await import('./Account.svelte') then { default: Account }}<Account {accountProfile} {isOffline} {accountSignedIn} {accountExpired} translate={t} onprofile={p => (accountProfile = p)} onlibrary={(rows,embedded) => { if (embedded) goHome(); homeComponent?.libraryChanged(rows,embedded); loadSidebarPlaylists(); }} onplay={playOnline} onqueue={queueSongs}/>{/await}</div>{/if}
-        <div class="home-pane" hidden={view !== 'home'}><Home bind:this={homeComponent} {accountProfile} {blocked} {history} {favorites} {downloads} {busy} {downloading} {isOffline} {isWeakNetwork} {downloadedIds} batchProgress={offlineBatch} onCancelDownload={cancelOfflineDownload} onOpenOfflineLibrary={() => openLibrary('offline')} current={currentSongId} jump={appearance.jumpToPlaying} translate={t} onplay={playOnline} onqueue={queueSongs} ondownload={downloadCollection} onfavorite={toggleFavorite} onhistory={() => openLibrary('history')} onopenartist={openArtistPage} onnavchange={recordNav} onback={goBackFromHomeDetail}/></div>
+        {#if accountOpened}<div class="home-pane" hidden={view !== 'account'}>{#await import('./Account.svelte') then { default: Account }}<Account {accountProfile} {isOffline} {accountSignedIn} {accountExpired} {guestMode} {guestOneTimeLogin} onToggleGuest={(next, goHomeAfter) => setGuestMode(next, Boolean(goHomeAfter))} onGuestLogin={startGuestOneTimeLogin} translate={t} onprofile={p => (accountProfile = p)} onlibrary={(rows,embedded) => { if (embedded) goHome(); homeComponent?.libraryChanged(rows,embedded); loadSidebarPlaylists(); }} onplay={playOnline} onqueue={queueSongs}/>{/await}</div>{/if}
+        <div class="home-pane" hidden={view !== 'home'}><Home bind:this={homeComponent} guestMode={guestMode && !guestOneTimeLogin} {accountProfile} {blocked} history={guestMode ? [] : history} favorites={guestMode ? [] : favorites} {downloads} {busy} {downloading} {isOffline} {isWeakNetwork} {downloadedIds} batchProgress={offlineBatch} onCancelDownload={cancelOfflineDownload} onOpenOfflineLibrary={() => openLibrary('offline')} current={currentSongId} jump={appearance.jumpToPlaying} translate={t} onplay={playOnline} onqueue={queueSongs} ondownload={downloadCollection} onfavorite={toggleFavorite} onhistory={() => openLibrary('history')} onopenartist={openArtistPage} onnavchange={recordNav} onback={goBackFromHomeDetail}/></div>
         {#if view === 'explore'}
           {#await import('./ExploreView.svelte') then { default: ExploreView }}
           <ExploreView
@@ -4318,7 +4552,7 @@
           {/await}
         {:else if view === 'music-library'}
           {#await import('./MusicLibrary.svelte') then { default: MusicLibrary }}
-          <MusicLibrary {history} {favorites} {downloads} {busy} {downloading} {smart} {isOffline} {isWeakNetwork} {downloadedIds} batchProgress={offlineBatch} onCancelDownload={cancelOfflineDownload} currentSong={playback.currentSong} jump={appearance.jumpToPlaying} bind:tab={libraryTab} bind:localId={libraryLocalId} bind:selection={librarySelection} translate={t}
+          <MusicLibrary {history} {favorites} {downloads} {busy} {downloading} {smart} {smartMaxTracks} {smartRunning} onRunSmartNow={() => void saveFrequentlyPlayed(true)} {isOffline} {isWeakNetwork} {downloadedIds} batchProgress={offlineBatch} onCancelDownload={cancelOfflineDownload} currentSong={playback.currentSong} jump={appearance.jumpToPlaying} bind:tab={libraryTab} bind:localId={libraryLocalId} bind:selection={librarySelection} translate={t}
             onsmart={setSmart} onplay={playOnline} onlocal={playLocal} onaccount={openAccount} onqueue={queueSongs} ondownload={downloadCollection} onfavorite={toggleFavorite} onopenartist={openArtistPage} onback={goBackFromLibraryDetail}/>
           {/await}
         {:else if view === 'artist' && activeArtist}
@@ -5222,7 +5456,7 @@
       </div>
     </div>
   {/if}
-  {#if accountExpired && !dismissedExpiredBanner && !isOffline}
+  {#if accountExpired && !dismissedExpiredBanner && !isOffline && !guestMode}
     <div class="transfer-status" role="alert">
       <span>{t('登录状态已过期，请重新登录')}</span>
       <div style="display:flex;gap:6px;align-items:center">
@@ -5718,6 +5952,12 @@
         <StorageSettings
           {smart}
           {setSmart}
+          {smartMaxTracks}
+          {setSmartMaxTracks}
+          {smartIncludeFavorites}
+          {setSmartIncludeFavorites}
+          {smartRunning}
+          onRunSmartNow={() => void saveFrequentlyPlayed(true)}
           {addFiles}
           {busy}
           {lyricsUsage}

@@ -16,6 +16,7 @@
     CheckCircle2,
     ChevronLeft,
     ExternalLink,
+    EyeOff,
     Cloud,
     FolderOpen,
     KeyRound,
@@ -51,6 +52,10 @@
     isOffline = false,
     accountSignedIn = false,
     accountExpired = false,
+    guestMode = false,
+    guestOneTimeLogin = false,
+    onToggleGuest,
+    onGuestLogin,
     translate: t = (s: string) => s,
   }: {
     onlibrary: (rows: Item[], embedded: boolean) => void;
@@ -61,6 +66,10 @@
     isOffline?: boolean;
     accountSignedIn?: boolean;
     accountExpired?: boolean;
+    guestMode?: boolean;
+    guestOneTimeLogin?: boolean;
+    onToggleGuest?: (next: boolean, goHome?: boolean) => void;
+    onGuestLogin?: () => void;
     translate?: Translate;
   } = $props();
 
@@ -198,31 +207,41 @@
     } catch {}
   }
 
-  function syncBrowser(embedded = false, fresh = false) {
+  function syncBrowser(embedded = false, fresh = false, oneTimeGuest = false) {
     if (embedded && isOffline) {
       message = '当前处于离线模式，请先关闭离线模式或恢复网络连接后再登录。';
       return Promise.resolve();
     }
     return run(async () => {
       const key = active?.id ?? 'lists';
+      const useFresh = fresh || oneTimeGuest;
       message = embedded
-        ? (fresh
-            ? '在弹出的窗口中选择另一个 Google 账号登录 YouTube Music，等待歌单出现后点击「完成并返回」。'
-            : '在弹出的账号窗口中登录 YouTube Music，等待歌单出现后点击「完成并返回」。')
+        ? (oneTimeGuest
+            ? '游客单次登录：请在弹出的窗口中登录临时账号，等待歌单出现后点击「完成并返回」（将于午夜 12:00 自动退出）。'
+            : useFresh
+              ? '在弹出的窗口中选择另一个 Google 账号登录 YouTube Music，等待歌单出现后点击「完成并返回」。'
+              : '在弹出的账号窗口中登录 YouTube Music，等待歌单出现后点击「完成并返回」。')
         : '请在已安装扩展的浏览器音乐库页面点击扩展，选择「将本页同步到桌面端」。';
       const rows = await invoke<Item[]>(
-        embedded ? (fresh ? 'account_switch' : 'mobile_library') : 'browser_library',
-        embedded && fresh
+        embedded ? (useFresh ? 'account_switch' : 'mobile_library') : 'browser_library',
+        embedded && useFresh
           ? { playlist: active?.id ?? null }
-          : { playlist: active?.id ?? null, ...(embedded ? { fresh } : {}) }
+          : { playlist: active?.id ?? null, ...(embedded ? { fresh: useFresh } : {}) }
       );
+      if (oneTimeGuest) {
+        onGuestLogin?.();
+      }
       if (active) browserTracks = rows;
       else {
         browserLists = rows;
         onlibrary(rows, embedded);
       }
       await refreshAuthStatus(false);
-      message = fresh ? `已切换账号并同步 ${rows.length} 个歌单` : `已成功同步 ${rows.length} 项内容`;
+      message = oneTimeGuest
+        ? `游客单次登录成功，已同步 ${rows.length} 个歌单（午夜 12:00 自动退出）`
+        : useFresh
+          ? `已切换账号并同步 ${rows.length} 个歌单`
+          : `已成功同步 ${rows.length} 项内容`;
       const persisted = key === 'lists'
         ? safeSetItem('browser-library:lists', JSON.stringify(rows))
         : writeCollectionCache('browser-library:' + key, rows);
@@ -261,6 +280,7 @@
       authStatus = { signedIn: false, expired: false, hasOauth: false, hasWebSession: false };
       onprofile?.({ name: '', avatar: '' });
       onlibrary([], false);
+      if (guestOneTimeLogin) onToggleGuest?.(false, false);
       await status();
       message = '已退出登录';
     });
@@ -494,6 +514,17 @@
         <div class="acc-title-row">
           <h1>{alias || accountProfile?.name || t('YouTube Music 账号中心')}</h1>
           <div class="acc-badges">
+            {#if guestOneTimeLogin}
+              <span class="acc-badge guest">
+                <EyeOff size={12} />
+                {t('游客单次登录 · 午夜 12:00 自动退出')}
+              </span>
+            {:else if guestMode}
+              <span class="acc-badge guest">
+                <EyeOff size={12} />
+                {t('游客模式 · 午夜 12:00 自动退出')}
+              </span>
+            {/if}
             <span class="acc-badge" class:ok={isSignedIn}>
               <CheckCircle2 size={12} />
               {t(isSignedIn ? '已登录' : '未登录')}
@@ -541,20 +572,52 @@
           <span>{t('退出登录')}</span>
         </button>
       {/if}
-      <button class="acc-btn primary" disabled={busy || isOffline} onclick={() => void syncBrowser(true, false)} title={isOffline ? t('当前处于离线模式，请先关闭离线模式或恢复网络连接后再登录。') : undefined}>
+      {#if !guestOneTimeLogin && onGuestLogin}
+        <button
+          class="acc-btn"
+          disabled={busy || isOffline}
+          onclick={() => void syncBrowser(true, true, true)}
+          title={t('单次游客账号登录，将于本地午夜 12:00 自动退出并清理缓存')}
+        >
+          <EyeOff size={15} />
+          <span>{t('游客单次登录（午夜 12 点退出）')}</span>
+        </button>
+      {/if}
+      {#if onToggleGuest}
+        <button
+          class="acc-btn"
+          class:primary={!isSignedIn && !guestMode}
+          disabled={busy}
+          onclick={() => onToggleGuest?.(!(guestMode || guestOneTimeLogin), !(guestMode || guestOneTimeLogin))}
+        >
+          <EyeOff size={15} />
+          <span>{t(guestOneTimeLogin ? '立即退出游客登录' : guestMode ? '退出游客模式' : isSignedIn ? '进入游客模式' : '游客模式浏览')}</span>
+        </button>
+      {/if}
+      <button class="acc-btn primary" disabled={busy || isOffline} onclick={() => void syncBrowser(true, false, guestMode && !isSignedIn)} title={isOffline ? t('当前处于离线模式，请先关闭离线模式或恢复网络连接后再登录。') : undefined}>
         <LogIn size={16} />
         <span>
           {t(active ? '同步私密歌单曲目' : isSignedIn ? '重新登录 / 同步歌单' : '登录 YouTube Music 并同步')}
         </span>
       </button>
-      {#if browserLists.length > 0 || accountProfile?.name || accountProfile?.avatar}
-        <button class="acc-btn danger" disabled={busy} onclick={logoutMobile} title={t('退出登录')}>
-          <LogOut size={15} />
-          <span>{t('退出登录')}</span>
+    </div>
+  </header>
+
+  {#if guestMode || guestOneTimeLogin}
+    <div class="acc-guest-banner" role="status">
+      <div class="acc-guest-text">
+        <EyeOff size={16} />
+        <span>{t(guestOneTimeLogin
+          ? '游客单次登录已启用：本会话为临时单次登录，不记录本地听歌统计与搜索历史，将于本地午夜 12:00 自动退出登录并清理临时账号缓存（跨日重启也会自动退出）。'
+          : '游客模式已开启：首页仅展示公共推荐，暂停记录本地听歌历史、搜索历史与账号播放上报，并将于本地午夜 12:00 自动退出。')}</span>
+      </div>
+      {#if onToggleGuest}
+        <button class="acc-btn small" onclick={() => onToggleGuest?.(false, false)}>
+          <span>{t(guestOneTimeLogin ? '立即退出游客登录' : '退出游客模式')}</span>
         </button>
       {/if}
     </div>
-  </header>
+  {/if}
 
   {#if isExpired}
     <div class="acc-expired-banner" role="alert">
@@ -904,6 +967,33 @@
   }
   .acc-expired-text > :global(svg) {
     color: #f59e0b;
+    flex: none;
+  }
+  .acc-badge.guest {
+    border-color: color-mix(in srgb, #a78bfa 50%, var(--border));
+    background: color-mix(in srgb, #a78bfa 16%, var(--card));
+    color: var(--text);
+  }
+  .acc-guest-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, #a78bfa 45%, var(--border));
+    background: color-mix(in srgb, #a78bfa 12%, var(--card));
+    font-size: 13px;
+  }
+  .acc-guest-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+  }
+  .acc-guest-text > :global(svg) {
+    color: #a78bfa;
     flex: none;
   }
   .acc-modal-backdrop {
