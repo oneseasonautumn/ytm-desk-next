@@ -1058,7 +1058,7 @@ impl Player {
         }
         let sink = Sink::connect_new(self.output.as_ref().expect("output initialized").mixer());
         sink.pause();
-        sink.set_volume(self.volume);
+        sink.set_volume(rodio_perceptual_gain(self.volume));
         let duration = source.total_duration();
         sink.append(source);
         if position > 0.0 {
@@ -1702,7 +1702,7 @@ impl Player {
                         session.volume(self.volume)?;
                     }
                 } else if let Some(sink) = &self.sink {
-                    sink.set_volume(self.volume);
+                    sink.set_volume(rodio_perceptual_gain(self.volume));
                 }
             }
             Command::AudioEffects(value) => self.set_effects(value.validated()?)?,
@@ -2044,6 +2044,20 @@ pub(crate) fn finalize_line_word_ends(lines: &mut [Lyric]) {
     }
 }
 
+/// Maps a normalized linear UI volume slider (`0.0..=1.0`) to a perceptually smooth
+/// linear amplitude gain for `rodio::Sink` (used on macOS / Linux and compatibility fallback).
+/// Human hearing is logarithmic; a 2.5 power curve gives comfortable fine-grained control
+/// in the quiet 1%–30% range instead of cramming all usable attenuation into 0%–10%.
+fn rodio_perceptual_gain(volume: f32) -> f32 {
+    if !volume.is_finite() || volume <= 0.0 {
+        0.0
+    } else if volume >= 1.0 {
+        1.0
+    } else {
+        volume.powf(2.5)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2165,5 +2179,20 @@ mod tests {
             ..ok
         };
         assert!(too_long.validated().is_err());
+    }
+
+    #[test]
+    fn rodio_perceptual_gain_maps_linear_slider_to_smooth_curve() {
+        assert_eq!(rodio_perceptual_gain(0.0), 0.0);
+        assert_eq!(rodio_perceptual_gain(-0.5), 0.0);
+        assert_eq!(rodio_perceptual_gain(f32::NAN), 0.0);
+        assert_eq!(rodio_perceptual_gain(1.0), 1.0);
+        assert_eq!(rodio_perceptual_gain(1.5), 1.0);
+        let low = rodio_perceptual_gain(0.1);
+        let mid = rodio_perceptual_gain(0.5);
+        let high = rodio_perceptual_gain(0.8);
+        assert!(low > 0.0 && low < 0.01, "10% slider should be genuinely quiet, got {low}");
+        assert!(mid > 0.15 && mid < 0.22, "50% slider should be around -15 dB, got {mid}");
+        assert!(low < mid && mid < high && high < 1.0);
     }
 }

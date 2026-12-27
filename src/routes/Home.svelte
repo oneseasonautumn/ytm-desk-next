@@ -693,6 +693,11 @@
       void refreshAccount();
     } else if (rows.length === 0) {
       accountLoggedOut = true;
+      preferAccount = false;
+      showGuest = true;
+      try {
+        localStorage.removeItem('account-home-enabled');
+      } catch {}
       resetAccountFeedState(true);
       void reloadGuestShelves();
     }

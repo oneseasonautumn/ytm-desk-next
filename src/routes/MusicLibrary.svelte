@@ -476,7 +476,16 @@
           {@render list(rows, tab==='offline')}
         {/if}
       {/if}
-    {:else if !pending&&!remote.length}<p>{t(tab==='offline'?'暂无已下载歌曲。':tab==='playlists'?'登录或同步后可在这里查看歌单。':tab==='favorites'?'暂无收藏。可在正在播放页或搜索结果中收藏歌曲。':'暂无本机记录。')}</p>{/if}
+    {:else if !pending&&!remote.length}
+      {#if tab === 'playlists'}
+        <div class="lib-signed-out">
+          <p>{t('登录后即可同步你的个人歌单、赞过的音乐与专属推荐。')}</p>
+          <button class="lib-pill-btn primary" onclick={onaccount}>{t('登录 YouTube Music')}</button>
+        </div>
+      {:else}
+        <p>{t(tab==='offline'?'暂无已下载歌曲。':tab==='favorites'?'暂无收藏。可在正在播放页或搜索结果中收藏歌曲。':'暂无本机记录。')}</p>
+      {/if}
+    {/if}
   {/if}
   {#if pending}<p role="status">{t('正在读取…')}</p>{:else if message}<p role="status">{t(message)}</p>{/if}
 </div>
@@ -566,4 +575,6 @@
   }
   .offline-unavailable{opacity:.45;transition:opacity .15s ease}
   .offline-unavailable:hover{opacity:.7}
+  .lib-signed-out{display:flex;flex-direction:column;align-items:flex-start;gap:10px;padding:16px 18px;border-radius:14px;border:1px solid var(--border);background:var(--card);margin-top:8px}
+  .lib-signed-out p{margin:0}
 </style>

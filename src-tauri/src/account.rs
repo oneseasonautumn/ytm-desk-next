@@ -342,8 +342,132 @@ fn token(form: &[(&str, &str)]) -> Result<Value, String> {
     Ok(data)
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountChangedEvent {
+    pub signed_in: bool,
+    pub expired: bool,
+    pub profile: AccountProfile,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAuthStatus {
+    pub signed_in: bool,
+    pub expired: bool,
+    pub has_oauth: bool,
+    pub has_web_session: bool,
+    pub profile: AccountProfile,
+}
+
+pub(crate) fn emit_account_changed(
+    app: &AppHandle,
+    signed_in: bool,
+    expired: bool,
+    profile: AccountProfile,
+) {
+    let _ = app.emit(
+        "account-changed",
+        AccountChangedEvent {
+            signed_in,
+            expired,
+            profile: profile.clone(),
+        },
+    );
+    let _ = app.emit("account-profile-updated", profile);
+}
+
+pub(crate) fn clear_music_account_session(app: &AppHandle) {
+    let mut cleared_any_window = false;
+    for label in [
+        "music-account",
+        "account-home",
+        "account-collection",
+        "account-feed",
+        "account-mixes",
+        "ytm-web",
+        "botguard-minter",
+    ] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.clear_all_browsing_data();
+            let _ = win.close();
+            cleared_any_window = true;
+        }
+    }
+
+    // On macOS (WKWebView) and Linux (WebKitGTK), cookies may persist in the platform
+    // WebKit data store even if no account window is currently open. Spawn a brief hidden
+    // account webview to invoke Tauri's cross-platform `clear_all_browsing_data()` without
+    // touching the `main` window's localStorage/preferences.
+    #[cfg(not(target_os = "windows"))]
+    if !cleared_any_window {
+        if let Ok(local_dir) = app.path().app_local_data_dir() {
+            let dir = local_dir.join("music-account");
+            if let Ok(blank) = url::Url::parse("about:blank") {
+                if let Ok(tmp) = tauri::WebviewWindowBuilder::new(
+                    app,
+                    "music-account-clear",
+                    tauri::WebviewUrl::External(blank),
+                )
+                .visible(false)
+                .skip_taskbar(true)
+                .inner_size(1.0, 1.0)
+                .data_directory(dir)
+                .build()
+                {
+                    let _ = tmp.clear_all_browsing_data();
+                    std::thread::sleep(Duration::from_millis(150));
+                    let _ = tmp.close();
+                }
+            }
+        }
+    }
+    let _ = cleared_any_window;
+
+    if let Ok(local_dir) = app.path().app_local_data_dir() {
+        let dir = local_dir.join("music-account");
+        if dir.exists() {
+            for attempt in 0..3 {
+                if fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                    break;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+            // Fallback on Windows: if WebView2 still holds a lock on the top folder,
+            // wipe cookie/storage files directly.
+            #[cfg(target_os = "windows")]
+            if dir.exists() {
+                for rel in [
+                    "EBWebView/Default/Network/Cookies",
+                    "EBWebView/Default/Network/Cookies-journal",
+                    "EBWebView/Default/Cookies",
+                    "EBWebView/Default/Cookies-journal",
+                    "EBWebView/Default/Local Storage",
+                    "EBWebView/Default/Session Storage",
+                ] {
+                    let target = dir.join(rel);
+                    if target.is_dir() {
+                        let _ = fs::remove_dir_all(&target);
+                    } else if target.is_file() {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+            }
+        }
+    }
+    crate::potoken::clear_session(app);
+    if let Some(cache) = app.try_state::<crate::catalog::OnlineCache>() {
+        cache.reset_stream_links();
+    }
+}
+
 #[tauri::command]
 pub async fn google_login(app: AppHandle) -> Result<(), String> {
+    if crate::desktop_settings::is_offline_mode(&app) {
+        return Err("离线模式下无法登录，请先关闭离线模式或恢复网络连接".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = ACCOUNT.try_lock().map_err(|_| "已有账号操作正在进行")?;
         let client = client()?;
@@ -423,7 +547,8 @@ pub async fn google_login(app: AppHandle) -> Result<(), String> {
         store_data.accounts.push(channel.clone());
         store_data.active_id = Some(channel.id.clone());
         let _ = save_account_store(&app, &store_data);
-        let _ = save_profile(&app, &channel.name, &channel.avatar);
+        let profile = save_profile(&app, &channel.name, &channel.avatar);
+        emit_account_changed(&app, true, false, profile);
         Ok(())
     })
     .await
@@ -456,7 +581,9 @@ pub async fn google_switch_account(app: AppHandle, id: String) -> Result<Account
         store("refresh", &refresh_tok)?;
         store_data.active_id = Some(target.id.clone());
         save_account_store(&app, &store_data)?;
-        Ok(save_profile(&app, &target.name, &target.avatar))
+        let profile = save_profile(&app, &target.name, &target.avatar);
+        emit_account_changed(&app, true, false, profile.clone());
+        Ok(profile)
     })
     .await
     .map_err(|_| "切换账号中断".to_string())?
@@ -484,7 +611,8 @@ pub async fn google_logout(app: AppHandle, id: Option<String>) -> Result<(), Str
             if let Some(next_acc) = store_data.accounts.iter().find(|a| &a.id == next_id) {
                 if let Ok(Some(rf)) = read(&format!("refresh:{next_id}")) {
                     let _ = store("refresh", &rf);
-                    let _ = save_profile(&app, &next_acc.name, &next_acc.avatar);
+                    let profile = save_profile(&app, &next_acc.name, &next_acc.avatar);
+                    emit_account_changed(&app, true, false, profile);
                     return Ok(());
                 }
             }
@@ -492,11 +620,142 @@ pub async fn google_logout(app: AppHandle, id: Option<String>) -> Result<(), Str
         if let Some(p) = profile_path(&app) {
             let _ = fs::remove_file(p);
         }
-        let _ = app.emit("account-profile-updated", AccountProfile::default());
-        remove("refresh")
+        clear_music_account_session(&app);
+        crate::offline::clear_account_scoped_snapshot(&app);
+        let _ = remove("refresh");
+        emit_account_changed(&app, false, false, AccountProfile::default());
+        Ok(())
     })
     .await
     .map_err(|_| "退出账号中断".to_string())?
+}
+
+#[tauri::command]
+pub async fn account_logout(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = ACCOUNT.try_lock().map_err(|_| "账号操作正在进行")?;
+        let mut store_data = load_account_store(&app);
+        for acc in &store_data.accounts {
+            let _ = remove(&format!("refresh:{}", acc.id));
+        }
+        store_data.accounts.clear();
+        store_data.active_id = None;
+        let _ = save_account_store(&app, &store_data);
+        let _ = remove("refresh");
+        if let Some(p) = profile_path(&app) {
+            let _ = fs::remove_file(p);
+        }
+        clear_music_account_session(&app);
+        crate::offline::clear_account_scoped_snapshot(&app);
+        emit_account_changed(&app, false, false, AccountProfile::default());
+        Ok(())
+    })
+    .await
+    .map_err(|_| "退出登录中断".to_string())?
+}
+
+#[tauri::command]
+pub async fn account_switch(
+    app: AppHandle,
+    playlist: Option<String>,
+) -> Result<Vec<crate::browser_sync::Item>, String> {
+    if crate::desktop_settings::is_offline_mode(&app) {
+        return Err("离线模式下无法切换账号，请先关闭离线模式或恢复网络连接".into());
+    }
+    let app_clear = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(p) = profile_path(&app_clear) {
+            let _ = fs::remove_file(p);
+        }
+        clear_music_account_session(&app_clear);
+        crate::offline::clear_account_scoped_snapshot(&app_clear);
+        emit_account_changed(&app_clear, false, false, AccountProfile::default());
+    })
+    .await
+    .map_err(|_| "切换账号准备失败".to_string())?;
+    crate::mobile_login::mobile_library(app, playlist, Some(true)).await
+}
+
+#[tauri::command]
+pub async fn account_status(
+    app: AppHandle,
+    verify: Option<bool>,
+) -> Result<AccountAuthStatus, String> {
+    let verify = verify.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut has_oauth = read("refresh").ok().flatten().is_some();
+        let has_web_dir = app
+            .path()
+            .app_local_data_dir()
+            .ok()
+            .map(|d| d.join("music-account"))
+            .is_some_and(|d| d.is_dir());
+        let mut has_web_session = has_web_dir;
+        let mut expired = false;
+        let mut profile = load_profile(&app);
+
+        if verify && !crate::desktop_settings::is_offline_mode(&app) {
+            if has_oauth {
+                if let (Ok(c), Ok(Some(rf))) = (client(), read("refresh")) {
+                    match token(&[
+                        ("grant_type", "refresh_token"),
+                        ("client_id", &c.client_id),
+                        ("client_secret", &c.client_secret),
+                        ("refresh_token", &rf),
+                    ]) {
+                        Ok(tok) => {
+                            if let Some(at) = tok["access_token"].as_str() {
+                                if let Some((name, avatar)) = fetch_google_channel_profile(at) {
+                                    profile = save_profile(&app, &name, &avatar);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if err.contains("过期") || err.contains("重新登录") || err.contains("invalid_grant") {
+                                has_oauth = false;
+                                expired = true;
+                                let _ = remove("refresh");
+                            }
+                        }
+                    }
+                }
+            }
+            if has_web_dir && !has_oauth {
+                // Verify whether the persisted music-account WebView still has valid auth cookies.
+                if crate::discovery::ytm_auth_headers(&app).is_none() {
+                    has_web_session = false;
+                    if !profile.name.is_empty() || !profile.avatar.is_empty() {
+                        expired = true;
+                    }
+                }
+            }
+        }
+
+        let signed_in = has_oauth || has_web_session;
+        if !signed_in && expired {
+            if let Some(p) = profile_path(&app) {
+                let _ = fs::remove_file(p);
+            }
+            profile = AccountProfile::default();
+            emit_account_changed(&app, false, true, profile.clone());
+        } else if !signed_in && (!profile.name.is_empty() || !profile.avatar.is_empty()) {
+            // Clear stale profile if neither OAuth nor web session exists.
+            if let Some(p) = profile_path(&app) {
+                let _ = fs::remove_file(p);
+            }
+            profile = AccountProfile::default();
+        }
+
+        Ok(AccountAuthStatus {
+            signed_in,
+            expired,
+            has_oauth,
+            has_web_session,
+            profile,
+        })
+    })
+    .await
+    .map_err(|_| "检查账号状态中断".to_string())?
 }
 
 #[tauri::command]

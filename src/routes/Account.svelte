@@ -3,12 +3,15 @@
   import { prefetchSong } from './prefetch-song';
   import { contextTrigger, showCollectionContextMenu, showTrackContextMenu } from './context-menu';
   import { safeSetItem, writeCollectionCache } from './storage-quota';
-  import { invoke } from '@tauri-apps/api/core';
+  import { invoke, isTauri } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { open } from '@tauri-apps/plugin-dialog';
   import { onMount } from 'svelte';
   import type { Translate } from '../i18n';
   import {
+    AlertTriangle,
     ArrowDown,
+    ArrowLeftRight,
     ArrowUp,
     CheckCircle2,
     ChevronLeft,
@@ -31,12 +34,23 @@
 
   type Item = { id: string; itemId?: string; title: string; detail: string; cover: string };
 
+  type AccountAuthStatus = {
+    signedIn: boolean;
+    expired: boolean;
+    hasOauth: boolean;
+    hasWebSession: boolean;
+    profile?: { name: string; avatar: string; updatedAt?: number };
+  };
+
   let {
     onplay,
     onlibrary,
     onqueue,
     accountProfile = { name: '', avatar: '' },
     onprofile,
+    isOffline = false,
+    accountSignedIn = false,
+    accountExpired = false,
     translate: t = (s: string) => s,
   }: {
     onlibrary: (rows: Item[], embedded: boolean) => void;
@@ -44,11 +58,21 @@
     onqueue?: (songs: Item[], mode: 'play' | 'next' | 'append', index?: number, shuffle?: boolean) => void;
     accountProfile?: { name: string; avatar: string };
     onprofile?: (next: { name: string; avatar: string }) => void;
+    isOffline?: boolean;
+    accountSignedIn?: boolean;
+    accountExpired?: boolean;
     translate?: Translate;
   } = $props();
 
   let configured = $state(false);
   let connected = $state(false);
+  let authStatus = $state<AccountAuthStatus>({
+    signedIn: false,
+    expired: false,
+    hasOauth: false,
+    hasWebSession: false,
+  });
+  let logoutConfirmOpen = $state(false);
   let busy = $state(false);
   let message = $state('');
   let items = $state<Item[]>([]);
@@ -57,6 +81,8 @@
   let loaded = $state(false);
   let browserLists = $state<Item[]>([]);
   let browserTracks = $state<Item[]>([]);
+  const isSignedIn = $derived(authStatus.signedIn || accountSignedIn || connected || browserLists.length > 0);
+  const isExpired = $derived((authStatus.expired || accountExpired) && !isSignedIn);
   let active = $state<Item | null>(null);
   let filterText = $state('');
   let alias = $state('');
@@ -157,27 +183,86 @@
     }
   }
 
-  function syncBrowser(embedded = false) {
+  function clearLocalAccountCaches() {
+    try {
+      localStorage.removeItem('browser-library:lists');
+      localStorage.removeItem('account-home-enabled');
+      const toRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('browser-library:') || k.startsWith('browser-library-v3:'))) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) localStorage.removeItem(k);
+    } catch {}
+  }
+
+  function syncBrowser(embedded = false, fresh = false) {
+    if (embedded && isOffline) {
+      message = '当前处于离线模式，请先关闭离线模式或恢复网络连接后再登录。';
+      return Promise.resolve();
+    }
     return run(async () => {
       const key = active?.id ?? 'lists';
       message = embedded
-        ? '在弹出的账号窗口中登录 YouTube Music，等待歌单出现后点击「完成并返回」。'
+        ? (fresh
+            ? '在弹出的窗口中选择另一个 Google 账号登录 YouTube Music，等待歌单出现后点击「完成并返回」。'
+            : '在弹出的账号窗口中登录 YouTube Music，等待歌单出现后点击「完成并返回」。')
         : '请在已安装扩展的浏览器音乐库页面点击扩展，选择「将本页同步到桌面端」。';
-      const rows = await invoke<Item[]>(embedded ? 'mobile_library' : 'browser_library', {
-        playlist: active?.id ?? null,
-      });
+      const rows = await invoke<Item[]>(
+        embedded ? (fresh ? 'account_switch' : 'mobile_library') : 'browser_library',
+        embedded && fresh
+          ? { playlist: active?.id ?? null }
+          : { playlist: active?.id ?? null, ...(embedded ? { fresh } : {}) }
+      );
       if (active) browserTracks = rows;
       else {
         browserLists = rows;
         onlibrary(rows, embedded);
       }
-      message = `已成功同步 ${rows.length} 项内容`;
+      await refreshAuthStatus(false);
+      message = fresh ? `已切换账号并同步 ${rows.length} 个歌单` : `已成功同步 ${rows.length} 项内容`;
       const persisted = key === 'lists'
         ? safeSetItem('browser-library:lists', JSON.stringify(rows))
         : writeCollectionCache('browser-library:' + key, rows);
       if (!persisted) {
         message += '（仅本次会话可用）';
       }
+    });
+  }
+
+  async function refreshAuthStatus(verify = false) {
+    if (!isTauri()) return;
+    try {
+      const st = await invoke<AccountAuthStatus>('account_status', { verify: verify && !isOffline });
+      if (st) {
+        authStatus = st;
+        if (st.profile && (st.profile.name || st.profile.avatar)) {
+          onprofile?.({ name: st.profile.name, avatar: st.profile.avatar });
+        }
+      }
+    } catch {}
+  }
+
+  async function performAccountLogout() {
+    logoutConfirmOpen = false;
+    await run(async () => {
+      await invoke('account_logout');
+      clearLocalAccountCaches();
+      browserLists = [];
+      browserTracks = [];
+      active = null;
+      items = [];
+      next = null;
+      list = null;
+      loaded = false;
+      connected = false;
+      authStatus = { signedIn: false, expired: false, hasOauth: false, hasWebSession: false };
+      onprofile?.({ name: '', avatar: '' });
+      onlibrary([], false);
+      await status();
+      message = '已退出登录';
     });
   }
 
@@ -279,11 +364,16 @@
   }
 
   function login() {
+    if (isOffline) {
+      message = '当前处于离线模式，请先关闭离线模式或恢复网络连接后再登录。';
+      return Promise.resolve();
+    }
     return run(async () => {
       message = '请在默认浏览器完成 Google 授权，然后返回这里。';
       await invoke('google_login');
       message = '';
       await status();
+      await refreshAuthStatus(false);
       list = null;
       await load();
     });
@@ -360,12 +450,32 @@
     } catch {}
     void run(async () => {
       await status();
-      const p = await invoke<{ name: string; avatar: string }>('account_profile', { refresh: connected }).catch(
+      await refreshAuthStatus(!isOffline);
+      const p = await invoke<{ name: string; avatar: string }>('account_profile', { refresh: connected && !isOffline }).catch(
         () => ({ name: '', avatar: '' })
       );
       if (p.avatar || p.name) onprofile?.(p);
-      if (connected) await load();
+      if (connected && !isOffline) await load();
     });
+    let unlistenAuth: (() => void) | undefined;
+    if (isTauri()) {
+      void listen<{ signedIn: boolean; expired: boolean; profile?: { name: string; avatar: string } }>('account-changed', ev => {
+        const p = ev.payload;
+        if (!p) return;
+        authStatus = { ...authStatus, signedIn: !!p.signedIn, expired: !!p.expired };
+        if (!p.signedIn) {
+          browserLists = [];
+          browserTracks = [];
+          active = null;
+          items = [];
+          list = null;
+          connected = false;
+        }
+      }).then(fn => { unlistenAuth = fn; });
+    }
+    return () => {
+      unlistenAuth?.();
+    };
   });
 </script>
 
@@ -384,6 +494,10 @@
         <div class="acc-title-row">
           <h1>{alias || accountProfile?.name || t('YouTube Music 账号中心')}</h1>
           <div class="acc-badges">
+            <span class="acc-badge" class:ok={isSignedIn}>
+              <CheckCircle2 size={12} />
+              {t(isSignedIn ? '已登录' : '未登录')}
+            </span>
             <span class="acc-badge" class:ok={browserLists.length > 0}>
               <CheckCircle2 size={12} />
               {browserLists.length ? t(`本地歌单 · ${browserLists.length} 个`) : t('未同步歌单')}
@@ -413,14 +527,24 @@
           <span>{t('返回我的歌单')}</span>
         </button>
       {/if}
-      <button class="acc-btn" disabled={busy} onclick={syncProfileAvatar} title={t('同步 YouTube / Google 账号头像与名称')}>
-        <RefreshCw size={15} class={busy ? 'acc-spin' : ''} />
-        <span>{t('同步头像')}</span>
-      </button>
-      <button class="acc-btn primary" disabled={busy} onclick={() => syncBrowser(true)}>
+      {#if isSignedIn}
+        <button class="acc-btn" disabled={busy || isOffline} onclick={syncProfileAvatar} title={t('同步 YouTube / Google 账号头像与名称')}>
+          <RefreshCw size={15} class={busy ? 'acc-spin' : ''} />
+          <span>{t('同步头像')}</span>
+        </button>
+        <button class="acc-btn" disabled={busy || isOffline} onclick={() => void syncBrowser(true, true)} title={t('切换账号')}>
+          <ArrowLeftRight size={15} />
+          <span>{t('切换账号')}</span>
+        </button>
+        <button class="acc-btn danger" disabled={busy} onclick={() => (logoutConfirmOpen = true)}>
+          <LogOut size={15} />
+          <span>{t('退出登录')}</span>
+        </button>
+      {/if}
+      <button class="acc-btn primary" disabled={busy || isOffline} onclick={() => void syncBrowser(true, false)} title={isOffline ? t('当前处于离线模式，请先关闭离线模式或恢复网络连接后再登录。') : undefined}>
         <LogIn size={16} />
         <span>
-          {t(active ? '同步私密歌单曲目' : browserLists.length ? '重新登录 / 同步歌单' : '登录 YouTube Music 并同步')}
+          {t(active ? '同步私密歌单曲目' : isSignedIn ? '重新登录 / 同步歌单' : '登录 YouTube Music 并同步')}
         </span>
       </button>
       {#if browserLists.length > 0 || accountProfile?.name || accountProfile?.avatar}
@@ -431,6 +555,19 @@
       {/if}
     </div>
   </header>
+
+  {#if isExpired}
+    <div class="acc-expired-banner" role="alert">
+      <div class="acc-expired-text">
+        <AlertTriangle size={16} />
+        <span>{t('登录状态已过期，请重新登录以继续同步个人歌单与推荐。')}</span>
+      </div>
+      <button class="acc-btn primary small" disabled={busy || isOffline} onclick={() => void syncBrowser(true, false)}>
+        <LogIn size={14} />
+        <span>{t('重新登录')}</span>
+      </button>
+    </div>
+  {/if}
 
   {#if message || busy}
     <div class="acc-status" role="status">
@@ -496,8 +633,17 @@
         {#if !browserLists.length}
           <div class="acc-empty">
             <ListMusic size={34} />
-            <strong>{t('暂无已同步的个人歌单')}</strong>
-            <p>{t('点击右上角「登录 YouTube Music 并同步」，登录后即可在桌面端直接点播收藏列表与定制每日探索。')}</p>
+            <strong>{t(isSignedIn ? '暂无已同步的个人歌单' : '登录 YouTube Music')}</strong>
+            <p>{t(isSignedIn ? '点击右上角「重新登录 / 同步歌单」即可在桌面端直接点播收藏列表与定制每日探索。' : '登录后即可同步你的个人歌单、赞过的音乐与专属推荐。')}</p>
+            <button
+              class="acc-btn primary"
+              disabled={busy || isOffline}
+              onclick={() => void syncBrowser(true, false)}
+              title={isOffline ? t('当前处于离线模式，请先关闭离线模式或恢复网络连接后再登录。') : undefined}
+            >
+              <LogIn size={15} />
+              <span>{t(isSignedIn ? '重新登录 / 同步歌单' : '立即登录 YouTube Music')}</span>
+            </button>
           </div>
         {:else}
           <div class="playlist-grid">
@@ -717,9 +863,89 @@
       </div>
     </aside>
   </div>
+
+  {#if logoutConfirmOpen}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="acc-modal-backdrop" onclick={e => e.target === e.currentTarget && (logoutConfirmOpen = false)}>
+      <div class="acc-modal" role="dialog" aria-modal="true" aria-labelledby="logout-confirm-title">
+        <h3 id="logout-confirm-title">{t('确认退出登录？')}</h3>
+        <p>{t('退出后将清除本机登录凭据与账号歌单缓存；已下载的离线歌曲、本地歌单、歌词缓存、主题与音效设置将完整保留，不会被删除。')}</p>
+        <div class="acc-modal-actions">
+          <button type="button" class="acc-btn" onclick={() => (logoutConfirmOpen = false)}>{t('取消')}</button>
+          <button type="button" class="acc-btn danger primary-danger" disabled={busy} onclick={() => void performAccountLogout()}>
+            <LogOut size={14} />
+            <span>{t('确认退出')}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
+  .acc-expired-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 12px 16px;
+    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, #f59e0b 45%, var(--border));
+    background: color-mix(in srgb, #f59e0b 12%, var(--card));
+    font-size: 13px;
+  }
+  .acc-expired-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+  }
+  .acc-expired-text > :global(svg) {
+    color: #f59e0b;
+    flex: none;
+  }
+  .acc-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1200;
+    background: rgba(0, 0, 0, 0.56);
+    backdrop-filter: blur(6px);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+  }
+  .acc-modal {
+    width: min(420px, 92vw);
+    border-radius: 18px;
+    padding: 22px;
+    background: var(--surface, var(--card));
+    border: 1px solid var(--border);
+    box-shadow: 0 20px 56px rgba(0, 0, 0, 0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .acc-modal h3 {
+    font-size: 17px;
+  }
+  .acc-modal p {
+    font-size: 13px;
+    line-height: 1.55;
+    color: var(--muted);
+  }
+  .acc-modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .primary-danger {
+    background: #dc2626 !important;
+    color: #fff !important;
+    border-color: transparent !important;
+  }
   .account-page {
     overflow: auto;
     height: 100%;

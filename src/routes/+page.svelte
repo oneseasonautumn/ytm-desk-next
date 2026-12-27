@@ -29,7 +29,7 @@
   import { getVersion } from '@tauri-apps/api/app';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { open } from '@tauri-apps/plugin-dialog';
-  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume2, Wifi, WifiOff, X } from '@lucide/svelte';
+  import { ArrowDown, ArrowUp, AudioLines, BarChart3, Captions, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Compass, Copy, Download, ExternalLink, Heart, History, House, Info, Languages, Library, Link2, ListMusic, LocateFixed, Maximize2, MessageSquareText, MicVocal, Minus, Minimize2, Music2, PanelTop, Pause, PictureInPicture2, Play, Plus, Radio, Repeat, Repeat1, RotateCw, Search, Shuffle, SkipBack, SkipForward, SlidersHorizontal, Smartphone, Sparkles, Square, ThumbsUp, Timer, Type, UserRound, Users, Video, Volume1, Volume2, VolumeX, Wifi, WifiOff, X } from '@lucide/svelte';
   import { onMount, tick, untrack } from 'svelte';
 
   type Snapshot = {
@@ -781,6 +781,23 @@
   let toastMessage = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let userAliasLabel = $state('');
+  let accountSignedIn = $state(false);
+  let accountExpired = $state(false);
+  let dismissedExpiredBanner = $state(false);
+  function clearAccountLocalCaches() {
+    try {
+      localStorage.removeItem('browser-library:lists');
+      localStorage.removeItem('account-home-enabled');
+      const toRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('browser-library:') || k.startsWith('browser-library-v3:'))) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) localStorage.removeItem(k);
+    } catch {}
+  }
   let accountProfile = $state<{ name: string; avatar: string }>({ name: '', avatar: '' });
   let lyricRefreshNonce = $state(0);
   let sidebarWidth = $state(390);
@@ -1043,8 +1060,19 @@
     void invoke<{ name: string; avatar: string }>('account_profile')
       .then(p => { if (p) accountProfile = p; })
       .catch(() => {});
+    void invoke<{ signedIn: boolean; expired: boolean; profile?: { name: string; avatar: string } }>('account_status', { verify: !isOffline })
+      .then(st => {
+        if (!st) return;
+        accountSignedIn = !!st.signedIn;
+        accountExpired = !!st.expired;
+        if (st.profile && (st.profile.name || st.profile.avatar)) {
+          accountProfile = { name: st.profile.name, avatar: st.profile.avatar };
+        }
+      })
+      .catch(() => {});
     void invoke('migrate_electron_cache').catch(() => {});
     let unlistenProfile: (() => void) | undefined;
+    let unlistenAccountChanged: (() => void) | undefined;
     void listen<{ name: string; avatar: string }>('account-profile-updated', ev => {
       if (ev.payload) accountProfile = ev.payload;
     }).then(fn => { unlistenProfile = fn; });
@@ -1060,6 +1088,36 @@
       } catch {}
       loadSidebarPlaylists();
     });
+    void listen<{ signedIn: boolean; expired: boolean; profile?: { name: string; avatar: string } }>('account-changed', ev => {
+      const p = ev.payload;
+      if (!p) return;
+      const wasSignedIn = accountSignedIn;
+      accountSignedIn = !!p.signedIn;
+      accountExpired = !!p.expired;
+      if (p.expired) dismissedExpiredBanner = false;
+      accountProfile = {
+        name: p.profile?.name ?? '',
+        avatar: p.profile?.avatar ?? '',
+      };
+      if (!p.signedIn) {
+        clearAccountLocalCaches();
+        sidebarPlaylists = [];
+        homeComponent?.libraryChanged([], false);
+        window.dispatchEvent(new CustomEvent('ytm-playlists-updated', { detail: [] }));
+        if (p.expired) {
+          showToast('登录状态已过期，请重新登录');
+        } else if (wasSignedIn) {
+          showToast('已退出登录');
+        }
+      } else {
+        dismissedExpiredBanner = false;
+        loadSidebarPlaylists();
+        void syncAccountPlaylists(true);
+        if (!wasSignedIn) {
+          showToast(`已登录：${accountProfile.name || 'YouTube Music'}`);
+        }
+      }
+    }).then(fn => { unlistenAccountChanged = fn; });
     let unlistenEnrich: (() => void) | undefined;
     void listen<{ key: string; lines: LyricLine[]; sources: string[]; note: string }>('lyrics-enrich-progress', ev => {
       const p = ev.payload;
@@ -1084,6 +1142,7 @@
     window.addEventListener('ytm-update-channel-changed', onUpdateChannelChanged);
     return () => {
       unlistenProfile?.();
+      unlistenAccountChanged?.();
       unlistenEnrich?.();
       unsubContextMenu();
       window.removeEventListener('ytm-lyrics-refresh', onLyricsRefresh);
@@ -1315,6 +1374,23 @@
           const maxPos = duration > 0 ? duration : Infinity;
           void control({ type: 'seek', value: Math.max(0, Math.min(maxPos, livePos + delta)) });
         }
+        return;
+      }
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        nudgeVolume(event.key === 'ArrowUp' ? 0.05 : -0.05, true);
+        return;
+      }
+      if (event.key === 'm' || event.key === 'M') {
+        event.preventDefault();
+        if (!event.repeat) toggleMute();
+        return;
+      }
+    }
+    if (!isTextInput && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !busy) {
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        nudgeVolume(event.key === 'ArrowUp' ? 0.01 : -0.01, true);
         return;
       }
     }
@@ -3658,9 +3734,14 @@
   }
 
   let volumeDraft = $state<number | null>(null);
+  let liveVol = $derived(volumeDraft ?? playback.volume);
+  let liveVolPct = $derived(Math.round(liveVol * 100));
+  let lastNonZeroVolume = $state(0.75);
   let volumeSyncTimer: number | undefined;
   let volumePending: number | null = null;
   let volumeSending = false;
+  let volumeWheelAccum = 0;
+  let volumeWheelResetTimer: number | undefined;
 
   async function flushVolume(value: number) {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0.75));
@@ -3698,22 +3779,65 @@
 
   function setVolumeRealtime(value: number, final = false) {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0.75));
-    volumeDraft = final ? null : clamped;
-    playback = { ...playback, volume: clamped };
+    const rounded = Math.round(clamped * 200) / 200;
+    if (rounded > 0.005) lastNonZeroVolume = rounded;
+    volumeDraft = final ? null : rounded;
+    playback = { ...playback, volume: rounded };
     if (final) {
       if (volumeSyncTimer !== undefined) {
         window.clearTimeout(volumeSyncTimer);
         volumeSyncTimer = undefined;
       }
-      void flushVolume(clamped);
+      void flushVolume(rounded);
       return;
     }
     if (volumeSyncTimer === undefined) {
-      void flushVolume(clamped);
+      void flushVolume(rounded);
       volumeSyncTimer = window.setTimeout(() => {
         volumeSyncTimer = undefined;
         if (volumeDraft !== null) void flushVolume(volumeDraft);
       }, 32);
+    }
+  }
+
+  function toggleMute() {
+    const cur = volumeDraft ?? playback.volume;
+    if (cur > 0.005) {
+      lastNonZeroVolume = cur;
+      setVolumeRealtime(0, true);
+      showToast(t('已静音'));
+    } else {
+      const restored = lastNonZeroVolume > 0.005 ? lastNonZeroVolume : 0.75;
+      setVolumeRealtime(restored, true);
+      showToast(t('音量 %s%').replace('%s', String(Math.round(restored * 100))));
+    }
+  }
+
+  function nudgeVolume(delta: number, announce = false) {
+    const cur = volumeDraft ?? playback.volume;
+    const next = Math.max(0, Math.min(1, Math.round((cur + delta) * 100) / 100));
+    setVolumeRealtime(next, true);
+    if (announce) {
+      showToast(next <= 0.001 ? t('已静音') : t('音量 %s%').replace('%s', String(Math.round(next * 100))));
+    }
+  }
+
+  function onVolumeWheel(event: WheelEvent) {
+    event.preventDefault();
+    const fine = event.shiftKey || event.altKey;
+    const step = fine ? 0.01 : 0.02;
+    const raw = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? -event.deltaY : event.deltaX;
+    if (!Number.isFinite(raw) || raw === 0) return;
+    // Normalize macOS trackpad pixel-level wheel ticks vs discrete mouse wheel notches
+    const unit = event.deltaMode === 1 ? raw * 16 : raw;
+    volumeWheelAccum += unit;
+    if (volumeWheelResetTimer !== undefined) window.clearTimeout(volumeWheelResetTimer);
+    volumeWheelResetTimer = window.setTimeout(() => { volumeWheelAccum = 0; }, 180);
+    const threshold = fine ? 24 : 36;
+    if (Math.abs(volumeWheelAccum) >= threshold) {
+      const ticks = Math.trunc(volumeWheelAccum / threshold);
+      volumeWheelAccum -= ticks * threshold;
+      nudgeVolume(Math.max(-5, Math.min(5, ticks)) * step, false);
     }
   }
 
@@ -4172,7 +4296,7 @@
       style:--panel-width={panelOpen ? `${sidebarWidth}px` : null}
     >
       <section class="library" aria-label="音乐浏览">
-        {#if accountOpened}<div class="home-pane" hidden={view !== 'account'}>{#await import('./Account.svelte') then { default: Account }}<Account {accountProfile} translate={t} onprofile={p => (accountProfile = p)} onlibrary={(rows,embedded) => { goHome(); homeComponent?.libraryChanged(rows,embedded); loadSidebarPlaylists(); }} onplay={playOnline} onqueue={queueSongs}/>{/await}</div>{/if}
+        {#if accountOpened}<div class="home-pane" hidden={view !== 'account'}>{#await import('./Account.svelte') then { default: Account }}<Account {accountProfile} {isOffline} {accountSignedIn} {accountExpired} translate={t} onprofile={p => (accountProfile = p)} onlibrary={(rows,embedded) => { if (embedded) goHome(); homeComponent?.libraryChanged(rows,embedded); loadSidebarPlaylists(); }} onplay={playOnline} onqueue={queueSongs}/>{/await}</div>{/if}
         <div class="home-pane" hidden={view !== 'home'}><Home bind:this={homeComponent} {accountProfile} {blocked} {history} {favorites} {downloads} {busy} {downloading} {isOffline} {isWeakNetwork} {downloadedIds} batchProgress={offlineBatch} onCancelDownload={cancelOfflineDownload} onOpenOfflineLibrary={() => openLibrary('offline')} current={currentSongId} jump={appearance.jumpToPlaying} translate={t} onplay={playOnline} onqueue={queueSongs} ondownload={downloadCollection} onfavorite={toggleFavorite} onhistory={() => openLibrary('history')} onopenartist={openArtistPage} onnavchange={recordNav} onback={goBackFromHomeDetail}/></div>
         {#if view === 'explore'}
           {#await import('./ExploreView.svelte') then { default: ExploreView }}
@@ -5098,6 +5222,15 @@
       </div>
     </div>
   {/if}
+  {#if accountExpired && !dismissedExpiredBanner && !isOffline}
+    <div class="transfer-status" role="alert">
+      <span>{t('登录状态已过期，请重新登录')}</span>
+      <div style="display:flex;gap:6px;align-items:center">
+        <button class="pill" onclick={() => { dismissedExpiredBanner = true; openAccount(); }}>{t('重新登录')}</button>
+        <button class="icon" aria-label={t('关闭')} onclick={() => (dismissedExpiredBanner = true)}><X size={16}/></button>
+      </div>
+    </div>
+  {/if}
   {#if downloadMessage}
     <div class="transfer-status" role="status"><span>{t(downloadMessage)}</span>
       {#if downloading}<button class="pill" disabled={cancelBatch} onclick={() => void cancelOfflineDownload()}>{t(cancelBatch ? '将停止' : '停止下载')}</button>
@@ -5154,10 +5287,39 @@
       <span class="elapsed">{time(dragging ?? playback.position)} <span>/</span> {time(duration)}</span>
     </div>
     <div class="player-end">
-      <label class="volume"><Volume2 size={18} aria-hidden="true"/><input aria-label="音量" type="range" min={0} max={1} step={0.01} value={volumeDraft ?? playback.volume}
-        oninput={event => setVolumeRealtime(event.currentTarget.valueAsNumber, false)}
-        onchange={event => setVolumeRealtime(event.currentTarget.valueAsNumber, true)}
-        onpointerup={() => { if (volumeDraft !== null) setVolumeRealtime(volumeDraft, true); }}/></label>
+      <div class="volume" onwheel={onVolumeWheel} title={t('滚轮微调 · 按住 Shift 精确 1%')}>
+        <button
+          class="icon volume-mute"
+          type="button"
+          aria-label={liveVol <= 0.005 ? t('取消静音') : t('静音')}
+          title={liveVol <= 0.005 ? t('取消静音') : t('静音')}
+          onclick={toggleMute}
+        >
+          {#if liveVol <= 0.005}
+            <VolumeX size={17} aria-hidden="true"/>
+          {:else if liveVol < 0.45}
+            <Volume1 size={17} aria-hidden="true"/>
+          {:else}
+            <Volume2 size={17} aria-hidden="true"/>
+          {/if}
+        </button>
+        <input
+          class="volume-slider"
+          aria-label={t('音量')}
+          type="range"
+          min={0}
+          max={1}
+          step={0.005}
+          value={liveVol}
+          style={`--vol-pct:${(liveVol * 100).toFixed(1)}%`}
+          oninput={event => setVolumeRealtime(event.currentTarget.valueAsNumber, false)}
+          onchange={event => setVolumeRealtime(event.currentTarget.valueAsNumber, true)}
+          onpointerup={() => { if (volumeDraft !== null) setVolumeRealtime(volumeDraft, true); }}
+          onpointercancel={() => { if (volumeDraft !== null) setVolumeRealtime(volumeDraft, true); }}
+          onblur={() => { if (volumeDraft !== null) setVolumeRealtime(volumeDraft, true); }}
+        />
+        <span class="volume-pct" aria-hidden="true">{liveVolPct}%</span>
+      </div>
       <div style="position:relative">
         <button
           class="icon"

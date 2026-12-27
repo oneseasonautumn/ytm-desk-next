@@ -3,9 +3,24 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 #[tauri::command]
-pub async fn mobile_library(app: AppHandle, playlist: Option<String>) -> Result<Vec<Item>, String> {
+pub async fn mobile_library(
+    app: AppHandle,
+    playlist: Option<String>,
+    fresh: Option<bool>,
+) -> Result<Vec<Item>, String> {
+    if crate::desktop_settings::is_offline_mode(&app) {
+        return Err("离线模式下无法登录，请先关闭离线模式或恢复网络连接".into());
+    }
     if app.get_webview_window("music-account").is_some() {
         return Err("请先完成已打开的账号窗口".into());
+    }
+    let is_fresh = fresh.unwrap_or(false);
+    if is_fresh {
+        let app_clear = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            crate::account::clear_music_account_session(&app_clear);
+        })
+        .await;
     }
     let page = match &playlist {
         Some(id) if super::browser_sync::valid(id) => {
@@ -14,9 +29,19 @@ pub async fn mobile_library(app: AppHandle, playlist: Option<String>) -> Result<
         Some(_) => return Err("歌单编号无效".into()),
         None => "https://music.youtube.com/library/playlists".to_owned(),
     };
-    let mut login = url::Url::parse("https://accounts.google.com/ServiceLogin").unwrap();
+    let mut login = url::Url::parse(if is_fresh {
+        "https://accounts.google.com/AccountChooser"
+    } else {
+        "https://accounts.google.com/ServiceLogin"
+    })
+    .unwrap();
     login.query_pairs_mut().append_pair("continue", &page);
-    let mut builder = WebviewWindowBuilder::new(&app, "music-account", WebviewUrl::External(login))
+    let initial_url = if is_fresh {
+        url::Url::parse("about:blank").unwrap()
+    } else {
+        login.clone()
+    };
+    let mut builder = WebviewWindowBuilder::new(&app, "music-account", WebviewUrl::External(initial_url))
         .title("YTM Desk · 登录后在音乐库点击「完成并返回」")
         .inner_size(900., 700.)
         .data_directory(
@@ -26,19 +51,24 @@ pub async fn mobile_library(app: AppHandle, playlist: Option<String>) -> Result<
                 .join("music-account"),
         )
         .on_navigation(|u| {
-            u.scheme() == "https"
-                && u.host_str().is_some_and(|h| {
-                    h == "google.com"
-                        || h.ends_with(".google.com")
-                        || h == "youtube.com"
-                        || h.ends_with(".youtube.com")
-                })
+            u.as_str() == "about:blank"
+                || (u.scheme() == "https"
+                    && u.host_str().is_some_and(|h| {
+                        h == "google.com"
+                            || h.ends_with(".google.com")
+                            || h == "youtube.com"
+                            || h.ends_with(".youtube.com")
+                    }))
         });
     #[cfg(not(target_os = "windows"))]
     {
         builder = builder.user_agent(crate::COMPAT_WEBVIEW_UA);
     }
     let win = builder.build().map_err(|e| e.to_string())?;
+    if is_fresh {
+        let _ = win.clear_all_browsing_data();
+        let _ = win.navigate(login);
+    }
     let collect = include_str!("../browser-sync/collect.js");
     let script = format!(
         r#"(()=>{{
@@ -79,13 +109,16 @@ pub async fn mobile_library(app: AppHandle, playlist: Option<String>) -> Result<
                             if let Ok(items) = serde_json::from_value::<Vec<Item>>(val["rows"].clone()) {
                                 let p_name = val["profile"]["name"].as_str().unwrap_or_default();
                                 let p_avatar = val["profile"]["avatar"].as_str().unwrap_or_default();
-                                if !p_avatar.is_empty() || !p_name.is_empty() {
-                                    let _ = crate::account::save_profile(&app_handle, p_name, p_avatar);
-                                }
+                                let profile = if !p_avatar.is_empty() || !p_name.is_empty() {
+                                    crate::account::save_profile(&app_handle, p_name, p_avatar)
+                                } else {
+                                    crate::account::AccountProfile::default()
+                                };
                                 if let Ok(dir) = app_handle.path().app_local_data_dir() {
                                     let _ = std::fs::create_dir_all(dir.join("music-account"));
                                 }
                                 crate::discovery::clear_auth_cache();
+                                crate::account::emit_account_changed(&app_handle, true, false, profile);
                                 let _ = win.close();
                                 return Ok(items);
                             }

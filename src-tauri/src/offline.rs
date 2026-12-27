@@ -309,6 +309,20 @@ pub(crate) fn load_snapshot_blocking(app: &AppHandle) -> OfflineLibrarySnapshot 
     load_snapshot_from_path(&path)
 }
 
+pub(crate) fn clear_account_scoped_fields(snapshot: &mut OfflineLibrarySnapshot) {
+    snapshot.playlists.clear();
+    snapshot.playlist_tracks.clear();
+    snapshot.home_shelves.clear();
+    snapshot.recents.clear();
+    snapshot.collections.clear();
+    // Strictly preserve `snapshot.favorites` (local favorites) and never touch `offline/` audio/covers/lyrics.
+    snapshot.updated_at = now_secs();
+}
+
+pub(crate) fn clear_account_scoped_snapshot(app: &AppHandle) {
+    let _ = update_snapshot_blocking(app, clear_account_scoped_fields);
+}
+
 #[tauri::command]
 pub async fn load_offline_library_snapshot(
     app: AppHandle,
@@ -719,5 +733,45 @@ mod tests {
         );
         assert!(cancelled_res.is_err());
         assert_eq!(cancel_attempts, 1);
+    }
+
+    #[test]
+    fn clears_account_scoped_snapshot_preserving_local_favorites_and_offline_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join(SNAPSHOT_FILE);
+        let offline_audio = dir.path().join("offline").join("wR5qHgv-Of4.m4a");
+        fs::create_dir_all(offline_audio.parent().unwrap()).unwrap();
+        fs::write(&offline_audio, b"fake-m4a-data").unwrap();
+
+        let mut snap = OfflineLibrarySnapshot::default();
+        apply_patch(
+            &mut snap,
+            OfflineLibrarySnapshotPatch {
+                playlists: Some(vec![json!({"id": "VLLM", "title": "Liked"})]),
+                playlist_tracks: Some(HashMap::from([(
+                    "VLLM".to_string(),
+                    vec![json!({"id": "wR5qHgv-Of4"})],
+                )])),
+                home_shelves: Some(vec![json!({"title": "Home"})]),
+                recents: Some(vec![json!({"id": "wR5qHgv-Of4"})]),
+                favorites: Some(vec![json!({"id": "local-fav-1", "title": "My Local Fav"})]),
+                collections: Some(HashMap::from([("VLLM".to_string(), json!({"cover": "x"}))])),
+            },
+        );
+        save_snapshot_to_path(&snap_path, &snap).unwrap();
+
+        let mut loaded = load_snapshot_from_path(&snap_path);
+        clear_account_scoped_fields(&mut loaded);
+        save_snapshot_to_path(&snap_path, &loaded).unwrap();
+
+        let after = load_snapshot_from_path(&snap_path);
+        assert!(after.playlists.is_empty());
+        assert!(after.playlist_tracks.is_empty());
+        assert!(after.home_shelves.is_empty());
+        assert!(after.recents.is_empty());
+        assert!(after.collections.is_empty());
+        assert_eq!(after.favorites.len(), 1);
+        assert_eq!(after.favorites[0]["id"], "local-fav-1");
+        assert!(offline_audio.is_file());
     }
 }

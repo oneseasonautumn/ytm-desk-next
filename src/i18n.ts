@@ -1436,6 +1436,13 @@ const rows:Record<string,readonly [string,string,string,string,string]> = {
   '加入收藏': ['加入收藏', 'Add to favorites', 'お気に入りに追加', '즐겨찾기에 추가', 'Tambah ke kegemaran'],
   '将此歌曲加入歌单': ['將此歌曲加入歌單', 'Add song to playlist', 'プレイリストに追加', '재생목록에 추가', 'Tambah lagu ke senarai main'],
   '选择目标歌单': ['選擇目標歌單', 'Choose a playlist', '追加先プレイリストを選択', '대상 재생목록 선택', 'Pilih senarai main'],
+  // Precision volume controls
+  '音量': ['音量', 'Volume', '音量', '음량', 'Kelantangan'],
+  '静音': ['靜音', 'Mute', 'ミュート', '음소거', 'Bisu'],
+  '取消静音': ['取消靜音', 'Unmute', 'ミュート解除', '음소거 해제', 'Nyahbisu'],
+  '已静音': ['已靜音', 'Muted', 'ミュート中', '음소거됨', 'Dibisukan'],
+  '音量 %s%': ['音量 %s%', 'Volume %s%', '音量 %s%', '음량 %s%', 'Kelantangan %s%'],
+  '滚轮微调 · 按住 Shift 精确 1%': ['滾輪微調 · 按住 Shift 精確 1%', 'Scroll to adjust · Hold Shift for 1% fine steps', 'スクロールで調整 · Shift で 1% 単位の微調整', '스크롤로 조절 · Shift 누르고 1% 정밀 조절', 'Tatal untuk laras · Tahan Shift untuk langkah 1%'],
   '暂无账号歌单': ['暫無帳號歌單', 'No account playlists yet', 'アカウントのプレイリストがありません', '계정 재생목록이 없습니다', 'Tiada senarai main akaun'],
   '刷新账号歌单': ['重新整理帳號歌單', 'Refresh account playlists', 'アカウントのプレイリストを更新', '계정 재생목록 새로고침', 'Muat semula senarai main akaun'],
   '已下载离线': ['已下載離線', 'Downloaded offline', 'オフライン保存済み', '오프라인 저장됨', 'Dimuat turun luar talian'],
@@ -1698,6 +1705,24 @@ const rows:Record<string,readonly [string,string,string,string,string]> = {
   'Bing / Google 翻译（兜底）': ['Bing / Google 翻譯（保底）', 'Bing / Google Translate (fallback)', 'Bing / Google 翻訳（フォールバック）', 'Bing / Google 번역(대체)', 'Terjemahan Bing / Google (sandaran)'],
   '手动搜索原歌词（LRCLIB · Unison · AMLL TTML · 酷狗 KRC）': ['手動搜尋原歌詞（LRCLIB · Unison · AMLL TTML · 酷狗 KRC）', 'Search lyrics manually (LRCLIB · Unison · AMLL TTML · Kugou KRC)', '歌詞を手動検索（LRCLIB · Unison · AMLL TTML · Kugou KRC）', '가사 수동 검색 (LRCLIB · Unison · AMLL TTML · Kugou KRC)', 'Cari lirik secara manual (LRCLIB · Unison · AMLL TTML · Kugou KRC)'],
   '实时探测 AMLL TTML、酷狗 KRC、Unison Variants (#ID)、Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics)、LRCLIB 与 YouTube 原生原词，按曲目永久锁定所选来源。': ['即時探測 AMLL TTML、酷狗 KRC、Unison Variants (#ID)、Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics)、LRCLIB 與 YouTube 原生原詞，依曲目永久鎖定所選來源。', 'Probe AMLL TTML, Kugou KRC, Unison Variants (#ID), Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics), LRCLIB, and YouTube native lyrics, locking your choice per track.', 'AMLL TTML・Kugou KRC・Unison Variants (#ID)・Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics)・LRCLIB・YouTube 原詞をリアルタイム検出し、曲ごとに固定できます。', 'AMLL TTML, Kugou KRC, Unison Variants (#ID), Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics), LRCLIB 및 YouTube 기본 가사를 실시간 탐색하고 트랙별로 고정합니다.', 'Kesan AMLL TTML, Kugou KRC, Unison Variants (#ID), Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics), LRCLIB dan lirik asal YouTube secara masa nyata serta kunci pilihan mengikut lagu.'],
+  // Auth UX: Login, Logout, Switch Account, Session Expiry
+  '切换账号': ['切換帳號', 'Switch account', 'アカウント切替', '계정 전환', 'Tukar akaun'],
+  '确认退出登录？': ['確認登出？', 'Sign out?', 'ログアウトしますか？', '로그아웃하시겠습니까?', 'Log keluar?'],
+  '退出后将清除本机登录凭据与账号歌单缓存；已下载的离线歌曲、本地歌单、歌词缓存、主题与音效设置将完整保留，不会被删除。': ['登出後將清除本機登入憑證與帳號歌單快取；已下載的離線歌曲、本機歌單、歌詞快取、主題與音效設定將完整保留，不會被刪除。', 'Signing out clears local login credentials and account playlist caches. Your downloaded offline songs, local playlists, lyrics cache, themes, and audio settings will be kept safe.', 'ログアウトするとローカルの認証情報とアカウント再生リストのキャッシュが削除されます。ダウンロード済みの曲・ローカル再生リスト・歌詞キャッシュ・テーマ・設定はそのまま保持されます。', '로그아웃하면 로컬 로그인 자격 증명과 계정 재생목록 캐시가 지워집니다. 다운로드한 오프라인 곡, 로컬 재생목록, 가사 캐시, 테마 및 오디오 설정은 안전하게 유지됩니다.', 'Log keluar akan memadam kelayakan log masuk dan cache senarai main akaun. Lagu luar talian dimuat turun, senarai main setempat, cache lirik, tema dan tetapan audio kekal selamat.'],
+  '确认退出': ['確認登出', 'Sign out', 'ログアウトする', '로그아웃', 'Log keluar'],
+  '已退出登录': ['已登出', 'Signed out', 'ログアウトしました', '로그아웃되었습니다', 'Telah log keluar'],
+  '已登录：%s': ['已登入：%s', 'Signed in: %s', 'ログインしました：%s', '로그인됨: %s', 'Log masuk: %s'],
+  '登录状态已过期，请重新登录': ['登入狀態已過期，請重新登入', 'Session expired — please sign in again', 'ログインの有効期限が切れました。再度ログインしてください', '로그인 세션이 만료되었습니다. 다시 로그인해 주세요', 'Sesi log masuk tamat tempoh — sila log masuk semula'],
+  '登录状态已过期，请重新登录以继续同步个人歌单与推荐。': ['登入狀態已過期，請重新登入以繼續同步個人歌單與推薦。', 'Your session has expired. Sign in again to keep syncing your playlists and recommendations.', 'ログインの有効期限が切れました。プレイリストやおすすめの同期を続けるには再ログインしてください。', '로그인 세션이 만료되었습니다. 개인 재생목록과 추천을 계속 동기화하려면 다시 로그인하세요.', 'Sesi anda telah tamat tempoh. Log masuk semula untuk terus menyegerakkan senarai main dan cadangan anda.'],
+  '重新登录': ['重新登入', 'Sign in again', '再ログイン', '다시 로그인', 'Log masuk semula'],
+  '当前处于离线模式，请先关闭离线模式或恢复网络连接后再登录。': ['目前處於離線模式，請先關閉離線模式或恢復網路連線後再登入。', 'Offline mode is active. Turn off offline mode or reconnect to the internet to sign in.', 'オフラインモード中です。ログインするにはオフラインモードを解除するかネットワークに接続してください。', '오프라인 모드입니다. 로그인하려면 오프라인 모드를 끄거나 네트워크에 다시 연결하세요.', 'Mod luar talian aktif. Matikan mod luar talian atau sambung semula internet untuk log masuk.'],
+  '登录 YouTube Music': ['登入 YouTube Music', 'Sign in to YouTube Music', 'YouTube Music にログイン', 'YouTube Music 로그인', 'Log masuk YouTube Music'],
+  '登录后即可同步你的个人歌单、赞过的音乐与专属推荐。': ['登入後即可同步你的個人歌單、讚過的音樂與專屬推薦。', 'Sign in to sync your personal playlists, Liked Music, and tailored recommendations.', 'ログインすると個人のプレイリスト、高評価した音楽、おすすめを同期できます。', '로그인하여 개인 재생목록, 좋아요 표시한 음악 및 맞춤 추천을 동기화하세요.', 'Log masuk untuk menyegerakkan senarai main peribadi, Muzik Disukai dan cadangan anda.'],
+  '立即登录 YouTube Music': ['立即登入 YouTube Music', 'Sign in to YouTube Music', '今すぐ YouTube Music にログイン', '지금 YouTube Music 로그인', 'Log masuk YouTube Music sekarang'],
+  '在弹出的窗口中选择另一个 Google 账号登录 YouTube Music，等待歌单出现后点击「完成并返回」。': ['在彈出的視窗中選擇另一個 Google 帳號登入 YouTube Music，等待歌單出現後點擊「完成並返回」。', 'Choose another Google account in the popup window to sign in to YouTube Music, then click "Done & Return" once your playlists appear.', 'ポップアップ画面で別の Google アカウントを選んで YouTube Music にログインし、プレイリストが表示されたら「完了して戻る」をクリックしてください。', '팝업 창에서 다른 Google 계정을 선택해 YouTube Music에 로그인한 뒤 재생목록이 표시되면 "완료 후 돌아가기"를 클릭하세요.', 'Pilih akaun Google lain dalam tetingkap timbul untuk log masuk ke YouTube Music, kemudian klik "Selesai & Kembali" setelah senarai main dipaparkan.'],
+  '已切换账号并同步 %s 个歌单': ['已切換帳號並同步 %s 個歌單', 'Switched account and synced %s playlists', 'アカウントを切り替え、%s 件のプレイリストを同期しました', '계정을 전환하고 재생목록 %s개를 동기화했습니다', 'Akaun ditukar dan %s senarai main disegerakkan'],
+  '已登录': ['已登入', 'Signed in', 'ログイン済み', '로그인됨', 'Log masuk'],
+  '未登录': ['未登入', 'Signed out', '未ログイン', '로그아웃됨', 'Belum log masuk'],
 };
 
 const templateCache = new Map<string, { regex: RegExp; parts: string[][] }>();

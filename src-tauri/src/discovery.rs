@@ -432,7 +432,7 @@ fn ytm_auth_session(app: &tauri::AppHandle, with_meta: bool) -> Option<(String, 
     None
 }
 
-fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
+pub(crate) fn ytm_auth_headers(app: &tauri::AppHandle) -> Option<(String, String)> {
     ytm_auth_session(app, false).map(|(c, a, _)| (c, a))
 }
 
