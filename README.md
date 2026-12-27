@@ -1,14 +1,14 @@
-# YTM Desk Next (Windows)
+# YTM Desk Next
 
 <p align="center">
-  <strong>Native Windows Desktop Client for YouTube Music</strong><br/>
-  Built with Tauri 2, Rust, Svelte 5, and libmpv
+  <strong>Cross-Platform Native Desktop Client for YouTube Music (Windows · macOS · Linux)</strong><br/>
+  Built with Tauri 2, Rust, Svelte 5, libmpv (Windows) &amp; rodio/Symphonia (macOS &amp; Linux)
 </p>
 
 <p align="center">
   <a href="#english">English</a> · <a href="#简体中文">简体中文</a> ·
   <a href="https://github.com/zuucha-gg/ytm-desk-next/releases">Downloads</a> ·
-  <a href="https://github.com/zuucha-gg/ytm-desk-android">Android Companion App</a>
+  <a href="https://github.com/zuucha-gg/ytm-mobile-next">Mobile Companion (Android &amp; iOS)</a>
 </p>
 
 ---
@@ -17,59 +17,58 @@
 
 ## English
 
-**YTM Desk Next** is a lightweight, native Windows desktop client for YouTube Music powered by Tauri 2, Rust, Svelte 5, and a dedicated libmpv/WASAPI audio engine. It is designed for responsive playback, rich word/syllable-timed lyrics, real-time audio visualization, AI karaoke, and seamless LAN pairing with the [Android app](https://github.com/zuucha-gg/ytm-desk-android).
+**YTM Desk Next** is a fast, native desktop client for YouTube Music running on **Windows, macOS (Apple Silicon & Intel), and Linux**. Powered by Tauri 2, Rust, and Svelte 5, it brings audiophile playback, 6-source word-synced lyrics with translation & accurate Japanese romaji, a KAREOKIE-inspired AI Karaoke Studio, offline/weak-network resilience, one-time Guest Mode, and seamless LAN pairing with [YTM Mobile Next (Android & iOS)](https://github.com/zuucha-gg/ytm-mobile-next).
 
 ### Key Features
 
-- **Native Audio Engine (`libmpv` & WASAPI)**
-  - Output device selector, **WASAPI Exclusive Mode**, loudness normalization, silence trim, configurable crossfade, parametric EQ, speed/pitch shift, and stereo reverb.
-  - **SponsorBlock** auto-skip for non-music segments in music videos.
-- **Immersive Theater Mode (`F11`) & Real-Time Audio Spectrum**
-  - WASAPI loopback 1024-pt FFT **48-band real-time audio spectrum** (Bars / Wave / Ring).
-  - Rotating vinyl / album cover switch, dynamic blurred backdrop, smooth track-switch animations, and floating desktop lyrics / mini widget.
-- **Multi-Source Word-Synced Lyrics**
-  - Concurrent providers (Better Lyrics, LRCLIB, NetEase, YouTube captions) with word/syllable-level sweep, romanization, translation, per-track timing offset calibration, and shareable **Lyric Posters**.
-- **AI Karaoke & Live Pitch Scoring**
-  - Vocal separation with **0–100% guide vocal mix**, Rust FFT-MPM vocal pitch graph extraction, and 3-layer denoised microphone pitch scoring.
-- **Queue, Playlists & Offline Library**
-  - True visible queue shuffling (immediately shuffles the upcoming queue list and restores original order when toggled off), duplicate prevention, and smart offline downloads with embedded `.lrc` lyrics.
-  - **External Playlist Importer** (Spotify / NetEase / QQ Music / Apple Music) and **Playlist Doctor** (duplicate & unavailable track cleanup).
-- **PC ↔ Android LAN Hub**
-  - Local network handoff, wireless headphone audio streaming to Android, PC GPU AI Karaoke offload for Android, and automatic cross-device preference/offset sync.
-- **Multi-Language UI & In-App Updater**
-  - Supports Simplified Chinese, Traditional Chinese, English, Japanese, Korean, and Malay, plus one-click GitHub Releases updates.
+- **Cross-Platform Native Audio & Precision Volume**
+  - **Windows**: Dedicated `libmpv` + WASAPI engine with output device selector, **WASAPI Exclusive Mode**, EBU R128 loudness normalization, true gapless silence trim, 10-band EQ, speed/pitch shift, reverb, crossfade, and **SponsorBlock** auto-skip.
+  - **macOS & Linux**: Native `rodio` + `Symphonia` playback with a **perceptual loudness volume curve (`v^2.5`)**, 0.5% slider precision, trackpad-smoothed wheel steps (`±2%`, `Shift`/`Alt` for `±1%`), live percentage readout, one-click mute, and global volume shortcuts.
+- **6-Source Word-Synced Lyrics, Translation & Tools**
+  - Concurrent probing across **AMLL TTML DB**, **Kugou KRC**, **Better Lyrics** (with **Daily Auto-Verify**), **Unison**, **LRCLIB**, and **YouTube Native**, with per-track source pinning and interlude `♪ ♪ ♪` markers.
+  - Multi-source translation (**NetEase**, **Unison**, **Bing / Edge Batch**, **Google** fallback) + Kangxi-normalized Japanese Romaji lock (prevents Japanese Kanji from turning into Chinese Pinyin).
+  - Built-in **Lyric Timing Editor**, shareable **Lyric Poster Generator**, **Lyrics Cache Manager**, and floating desktop lyrics overlay.
+- **KAREOKIE-Inspired AI Karaoke Studio**
+  - Live **Key Shift (`-6..+6` semitones)** & **Tempo (`0.8x–1.1x`)** synced to canvas pitch bars, **Guide Melody Synth**, AI vocal separation with **0–100% guide vocal mix**, octave tolerance, mic latency calibration (`-200ms..+200ms`), real-time **Vibrato detection**, **A-B Loop**, and a persistent **5-Axis SVG Pentagon Radar Summary**.
+- **Offline Library, Smart Downloads & Weak-Network Resilience**
+  - **Smart Downloads**: Configurable `50 / 100 / 200 / 500` track cap (`2 GiB` budget), prioritizes favorites & frequently played tracks, auto-pauses on weak networks/offline/guest mode, and supports one-click manual sync.
+  - Batch playlist offline download, disk library snapshots, auto low-bitrate step-down on weak networks, and bounded offline queue auto-skip.
+- **Account, One-Time Guest Mode & Privacy**
+  - Smooth sign-in, sign-out, account switching, and session-expiry recovery while preserving offline songs, local playlists, and lyrics caches.
+  - **Guest Mode & One-Time Guest Login**: Browse public recommendations without signing out, or sign into a temporary guest account that **automatically signs out and clears temporary caches at local midnight (`00:00`)** (including on wake or next-day launch).
+- **External Playlist Importer, LAN Hub, Ambilight & 6 Languages**
+  - Import & diagnose playlists from **Spotify, NetEase, QQ Music, Apple Music, YouTube, CSV, or plain text**.
+  - **Listen Together** rooms, **PC ↔ Mobile LAN Remote**, **Discord Rich Presence**, **Last.fm / ListenBrainz**, **OpenRGB / Razer Chroma / SteelSeries GG** keyboard ambilight, and full 6-language UI (`zh-CN`, `zh-TW`, `en`, `ja`, `ko`, `ms`).
+
+### Installation
+
+Download the latest release from [GitHub Releases](https://github.com/zuucha-gg/ytm-desk-next/releases):
+
+| Platform | File | Notes |
+| :--- | :--- | :--- |
+| **Windows (x64)** | `YTM-Desk-Next_*_x64-setup.exe` | Compact NSIS installer with in-app updater |
+| **macOS (Apple Silicon)** | `YTM.Desk.Next_*_aarch64.dmg` | M1 / M2 / M3 / M4 Macs |
+| **macOS (Intel)** | `YTM.Desk.Next_*_x64.dmg` | Intel Macs |
+| **Linux (Debian / Ubuntu)** | `YTM.Desk.Next_*_amd64.deb` | `sudo apt install ./YTM.Desk.Next_*_amd64.deb` |
+| **Linux (Universal)** | `YTM.Desk.Next_*_amd64.AppImage` | `chmod +x` and run directly |
+
+> **macOS First Launch (Gatekeeper)**: Since macOS builds are ad-hoc signed, drag **YTM Desk Next** into `/Applications` and run once in Terminal:
+> ```bash
+> xattr -cr "/Applications/YTM Desk Next.app" && open "/Applications/YTM Desk Next.app"
+> ```
 
 ### Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
 | `Space` | Play / Pause |
-| `←` / `→` | Seek −5s / +5s |
-| `Ctrl + ←` / `Ctrl + →` | Previous / Next track |
-| `F11` | Toggle Fullscreen Theater Mode |
-| `Ctrl + K` | Focus Search |
-
-### Installation
-
-Download the latest Windows installer (`YTM Desk Next_*_x64-setup.exe`) from the [Releases](https://github.com/zuucha-gg/ytm-desk-next/releases) page.
-
-### Building from Source
-
-**Prerequisites**: Windows 10/11 x64, Node.js 20+, Rust stable toolchain, WebView2, and MSVC Build Tools.
-
-```powershell
-# 1. Install frontend dependencies
-npm install
-
-# 2. Place runtime helpers (libmpv-2.dll, yt-dlp.exe, YtmMpv.exe, etc.) into src-tauri/tools/
-#    (Run platform/windows/Build-AudioHost.ps1 to compile native C++ audio/media hosts)
-
-# 3. Run in development mode
-npm run tauri dev
-
-# 4. Build Windows NSIS installer
-npx tauri build --bundles nsis
-```
+| `←` / `→` | Seek `-5s` / `+5s` |
+| `↑` / `↓` | Volume `+5%` / `-5%` (`Shift + ↑/↓` for `±1%` fine control) |
+| `M` | Mute / Unmute |
+| `Ctrl/Cmd + K` | Quick Spotlight Search |
+| `F11` | Toggle Immersive / Theater Mode |
+| `Alt + ←` / `→` | Navigate Back / Forward (also Mouse Side Buttons) |
+| `Esc` | Layered Back / Dismiss Overlays |
 
 ---
 
@@ -77,64 +76,51 @@ npx tauri build --bundles nsis
 
 ## 简体中文
 
-**YTM Desk Next** 是一款基于 Tauri 2、Rust、Svelte 5 与 libmpv/WASAPI 打造的轻量级 Windows 原生 YouTube Music 桌面客户端，主打流畅播控、多源逐字歌词、实时音频频谱、AI 伴奏打分以及与 [安卓客户端](https://github.com/zuucha-gg/ytm-desk-android) 的局域网无缝联动。
+**YTM Desk Next** 是一款基于 **Tauri 2 + Rust + Svelte 5** 打造的跨平台 YouTube Music 原生桌面客户端，全面支持 **Windows、macOS（Apple Silicon / Intel）与 Linux**。它提供专业级音频引擎、6 源逐字歌词与翻译/日语罗马音、KAREOKIE 级 K 歌练唱室、智能离线与弱网容错、游客单次登录，以及与 [YTM Mobile Next（Android & iOS）](https://github.com/zuucha-gg/ytm-mobile-next) 的局域网互联。
 
 ### 核心特性
 
-- **原生音频引擎（`libmpv` & WASAPI）**
-  - 支持音频输出设备切换、**WASAPI 独占模式**、响度均衡、首尾静音裁剪、交叉淡入淡出、均衡器、变速/变调与立体声混响。
-  - 内置 **SponsorBlock**，自动跳过 MV 中的非音乐片段。
-- **全屏剧院模式（`F11`）与实时音频频谱**
-  - 基于 WASAPI 环回采集的 1024 点 FFT **48 频段实时频谱**（柱状 / 波形 / 环形）。
-  - 黑胶唱片 / 专辑封面切换、流光动态背景、丝滑切歌动画、桌面悬浮歌词与轻量悬浮窗。
-- **多源逐字歌词与歌词海报**
-  - 并发聚合 Better Lyrics、LRCLIB、网易云与 YouTube 字幕，支持逐字/音节推进、罗马音与翻译双语显示、单曲时间轴微调，以及一键生成**歌词海报**。
-- **AI 卡拉 OK 伴奏与实时音准打分**
-  - 支持 **0–100% 导唱比例调节**、Rust FFT-MPM 干声参考音高提取，以及三层麦克风降噪的实时练歌打分。
-- **队列管理、歌单工具与离线下载**
-  - **可见式随机播放**（开启后直接打乱并展示在待播队列中，关闭后恢复原序）、一键防重、带 `.lrc` 歌词的离线下载管理。
-  - 内置**外部歌单导入器**（Spotify / 网易云 / QQ 音乐 / Apple Music）与**歌单体检工具**（去重与灰歌清理）。
-- **PC ↔ 安卓局域网互联（LAN Hub）**
-  - 局域网无缝接力播放、手机无线耳机听电脑音频、手机调用 PC 独显跑 AI 伴奏、双端置顶/屏蔽艺人/歌词时间轴自动双向同步。
-- **多语言界面与应用内更新**
-  - 完整支持简体中文、繁體中文、English、日本語、한국어、Bahasa Melayu，支持从 GitHub Releases 一键检查更新。
+- **全平台原生音频 & 精确音量控制**
+  - **Windows**：独立 `libmpv` + WASAPI 引擎，支持声卡指定、**WASAPI 独占直通**、EBU R128 响度均衡、首尾静音真无缝裁剪、10 段 EQ、升降调/变速/混响、淡入淡出与 **SponsorBlock** 自动跳过非音乐片段。
+  - **macOS & Linux**：原生 `rodio` + `Symphonia` 引擎，内置**人耳感知音量曲线（`v^2.5`）**、0.5% 步进滑块、Mac 触控板防抖滚轮微调（默认 `±2%`，按住 `Shift`/`Alt` 精确 `±1%`）、百分比实时显示、一键静音与键盘微调。
+- **6 源逐字歌词、多源翻译与歌词工具**
+  - 支持 **AMLL TTML DB**、**酷狗 KRC**、**Better Lyrics（支持每日自动静默验证）**、**Unison**、**LRCLIB** 与 **YouTube 原词**，单曲可永久锁定音源，自动补充间奏 `♪ ♪ ♪` 提示。
+  - 内置 **网易云 / Unison / Bing 批量 / Google** 多源翻译，搭配康熙部首规范化与日语锁，彻底杜绝日语歌词被误标为中文拼音。
+  - 内置 **歌词时间轴编辑器**、**歌词海报生成**、**歌词缓存管理** 与桌面悬浮歌词。
+- **KAREOKIE 级 AI K 歌练唱室**
+  - 支持实时 **升降调（`-6 ~ +6` 半音）** 与 **变速（`0.8x–1.1x`）**、**导唱旋律音**、AI 伴奏 **0–100% 导唱人声比例**、八度容错、麦克风延迟校准（`-200ms ~ +200ms`）、实时 **颤音（Vibrato）检测**、**A-B 片段循环** 与可随时回看的 **5 维 SVG 雷达图结算报告**。
+- **智能离线（Smart Downloads）与弱网优化**
+  - **Smart Downloads**：支持 `50 / 100 / 200 / 500` 首上限与 `2 GiB` 磁盘限额，优先缓存已收藏与常听曲目，弱网/离线/游客模式下自动暂停，支持一键立即执行。
+  - 支持歌单批量离线下载、离线磁盘快照、弱网自动降码率与离线队列自动跳过未下载曲目。
+- **账号管理 & 游客单次登录（午夜 12 点自动退出）**
+  - 完善的登录、切号、登出确认与过期提醒，退出时完整保留离线歌曲、本地歌单与歌词缓存。
+  - **游客模式 & 游客单次登录**：支持不退出主账号临时切换公共游客推荐，也支持独立干净窗口单次登录游客账号，**本地午夜 12:00（`00:00`）自动退出并清理临时缓存**（休眠唤醒与次日重启同样自动补检退出）。
+- **外部歌单导入、互联与氛围灯**
+  - 支持 **Spotify / 网易云 / QQ 音乐 / Apple Music / YouTube / CSV / 文本** 一键导入与歌单体检（去重/失效检测）。
+  - 支持 **共同收听（Listen Together）**、**手机与电脑局域网双向遥控**、**Discord Rich Presence**、**Last.fm / ListenBrainz**、**OpenRGB / Razer Chroma / SteelSeries GG** 键盘氛围灯联动，以及完整的 6 语言界面。
 
-### 常用快捷键
+### 安装方式
 
-| 快捷键 | 功能 |
-| :--- | :--- |
-| `Space` | 播放 / 暂停 |
-| `←` / `→` | 倒退 5 秒 / 快进 5 秒 |
-| `Ctrl + ←` / `Ctrl + →` | 上一首 / 下一首 |
-| `F11` | 进入 / 退出全屏剧院模式 |
-| `Ctrl + K` | 打开搜索 |
+前往 [Releases 页面](https://github.com/zuucha-gg/ytm-desk-next/releases) 下载对应平台安装包：
 
-### 下载安装
+| 平台 | 安装包 | 说明 |
+| :--- | :--- | :--- |
+| **Windows (x64)** | `YTM-Desk-Next_*_x64-setup.exe` | 精简 NSIS 安装包，支持应用内检查更新 |
+| **macOS (Apple Silicon)** | `YTM.Desk.Next_*_aarch64.dmg` | M1 / M2 / M3 / M4 芯片 Mac |
+| **macOS (Intel)** | `YTM.Desk.Next_*_x64.dmg` | Intel 芯片 Mac |
+| **Linux (Debian / Ubuntu)** | `YTM.Desk.Next_*_amd64.deb` | `sudo apt install ./YTM.Desk.Next_*_amd64.deb` |
+| **Linux (通用)** | `YTM.Desk.Next_*_amd64.AppImage` | 赋予可执行权限后直接运行 |
 
-前往 [Releases](https://github.com/zuucha-gg/ytm-desk-next/releases) 页面下载最新 Windows 安装包（`YTM Desk Next_*_x64-setup.exe`）直接安装即可。
+> **macOS 首次启动提示**：将 **YTM Desk Next** 拖入「应用程序」后，在终端执行一次解除隔离并启动：
+> ```bash
+> xattr -cr "/Applications/YTM Desk Next.app" && open "/Applications/YTM Desk Next.app"
+> ```
 
-### 从源码构建
+### 开发与构建
 
-**环境要求**：Windows 10/11 x64、Node.js 20+、Rust Stable、WebView2、MSVC 构建工具。
-
-```powershell
-# 1. 安装前端依赖
+```bash
 npm install
-
-# 2. 准备外部运行时（将 libmpv-2.dll、yt-dlp.exe 等放入 src-tauri/tools/，
-#    并可通过 platform/windows/Build-AudioHost.ps1 编译原生 C++ 音频宿主）
-
-# 3. 启动开发环境
-npm run tauri dev
-
-# 4. 构建 Windows NSIS 安装包
-npx tauri build --bundles nsis
+npm run dev          # 本地开发调试
+npm run check        # TypeScript & Svelte 静态检查
+npm run build        # 构建前端产物
 ```
-
----
-
-### Disclaimer / 免责声明
-
-This is an unofficial, independent third-party client created for personal and educational use. It is not affiliated with, endorsed by, or sponsored by Google LLC or YouTube.
-
-本项目为独立开发的非官方第三方客户端，仅供个人学习与技术交流使用，与 Google LLC 或 YouTube 没有任何隶属或合作关系。
