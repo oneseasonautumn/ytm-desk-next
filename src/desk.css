@@ -1564,3 +1564,33 @@ button.setting-row:hover:enabled { background: var(--hover); }
 .offline-unavailable:hover {
   opacity: 0.72;
 }
+
+/* Reflow saved sidebar sizes when the window shrinks. */
+.desk .workspace.has-panel {
+  grid-template-columns: minmax(0, 1fr) 6px minmax(0, min(var(--panel-width, 390px), 55%));
+}
+.desk .content { grid-template-columns: minmax(0, 1fr); }
+.desk :is(.library, .details, .tracks, .queue, .topbar, .search-track > button:first-child) {
+  min-width: 0;
+}
+.desk .notice, .desk .toast-pill, .desk .transfer-status {
+  box-sizing: border-box;
+  max-width: min(460px, calc(100% - 40px));
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.desk .notice > span {
+  min-width: 0;
+  max-height: min(7em, 35dvh);
+  overflow-y: auto;
+}
+.desk .notice > button { flex: none; }
+.desk .toast-pill, .desk .transfer-status { max-height: 35dvh; overflow-y: auto; }
+.desk .toast-pill { border-radius: 14px; }
+.desk.mini-mode :is(.notice, .toast-pill, .transfer-status) { bottom: 6px; }
+@media (max-width: 760px) {
+  .desk:not(.mini-mode) .navigation { overflow-x: auto; }
+}
+@media (max-height: 640px) and (min-width: 761px) {
+  .desk:not(.mini-mode) .navigation { overflow-y: auto; gap: 8px; }
+}

@@ -23,3 +23,13 @@ The fork also includes a Windows installer workflow under GitHub Actions → Bui
 ## Playback checks
 
 Use a recording you have permission to play. Check ordinary playback first, then a Premium-only entry with a matching public lyric upload. Confirm the original artwork and title remain visible through seek, next and previous. Check that a cover-only search fails without playing the cover. The runtime must be available for online search. No audio is bundled.
+
+## CJK search and window update
+
+For a fresh installation use this source tree. The separate incremental patch applies only to the preceding ytm-public-fallback-source.zip.
+
+The app checks the song title and artist together for kana, Hangul and Han characters. It searches the original spelling with 歌詞, 歌词 or 가사, the romanized spelling with lyrics, and the original terms with and without lyrics. For 夜紛い by ヨルシカ it knows Yomagai and Yorushika locally. Other CJK names may send the title and artist individually to the existing Google romanization service during online fallback. Each request has a three-second timeout. A failed lookup leaves the original spelling available. Han-only names default to Mandarin when there are no Japanese or Korean script cues. Readings, stage names and alternate spellings can differ.
+
+The app uses the same aliases during search and final verification. Errors distinguish missing public status, changed video IDs, metadata request failures and version mismatches. This update retains the public-only check. It does not guarantee that a particular video is playable.
+
+For a layout check, set the sidebar wide, then resize to 710 by 510. The sidebar should shrink, long titles should truncate and error text should wrap while the close button remains accessible.

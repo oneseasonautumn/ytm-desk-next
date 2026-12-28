@@ -985,6 +985,10 @@ fn resolve_line_romaji_lang<'a>(text: &str, song_lang: &'a str) -> &'a str {
     }
 }
 
+pub(crate) fn romanize_search_field(text: &str, language: &str) -> String {
+    google_romanize_line(&http_agent(3), text, language).unwrap_or_default()
+}
+
 fn google_romanize_line(agent: &ureq::Agent, text: &str, song_lang: &str) -> Result<String, String> {
     let normalized = normalize_kangxi_radicals(text);
     let sl = resolve_line_romaji_lang(&normalized, song_lang);

@@ -103,7 +103,135 @@ fn excluded(s: &str) -> bool {
     .any(|m| lower.contains(m))
 }
 
-pub fn score(
+// Build aliases once for both flat search and full metadata verification.
+pub struct Search {
+    titles: Vec<String>,
+    artists: Vec<String>,
+    pub queries: Vec<String>,
+}
+
+fn script(s: &str) -> &'static str {
+    if s.chars()
+        .any(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ｦ'..='ﾝ'))
+    {
+        "ja"
+    } else if s
+        .chars()
+        .any(|c| matches!(c, '가'..='힣' | 'ㄱ'..='ㆎ' | 'ᄀ'..='ᇿ'))
+    {
+        "ko"
+    } else if s.chars().any(|c| matches!(c, '㐀'..='鿿')) {
+        "zh-CN"
+    } else {
+        ""
+    }
+}
+
+fn fold(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'ā' | 'á' | 'ǎ' | 'à' => 'a',
+            'ē' | 'é' | 'ě' | 'è' => 'e',
+            'ī' | 'í' | 'ǐ' | 'ì' => 'i',
+            'ō' | 'ó' | 'ǒ' | 'ò' => 'o',
+            'ū' | 'ú' | 'ǔ' | 'ù' | 'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' => 'u',
+            _ => c,
+        })
+        .collect()
+}
+
+impl Search {
+    pub fn new(title: &str, artist: &str, romanize: impl Fn(&str, &str) -> String) -> Self {
+        let lang = script(&format!("{title} {artist}"));
+        let aliases = |s: &str| {
+            let mut names = vec![s.trim().to_owned()];
+            let local = script(s);
+            let alias = match s.trim().to_lowercase().as_str() {
+                "夜紛い" => "Yomagai".into(),
+                "ヨルシカ" => "Yorushika".into(),
+                "yomagai" => "夜紛い".into(),
+                "yorushika" => "ヨルシカ".into(),
+                _ if local.is_empty() => String::new(),
+                _ => fold(&romanize(s, if local == "zh-CN" { lang } else { local })),
+            };
+            if !alias.trim().is_empty() && alias != names[0] {
+                names.push(alias);
+            }
+            names
+        };
+        let titles = aliases(title);
+        let artists = aliases(artist);
+        let base = format!("{} {}", titles[0], artists[0]);
+        let tag = match lang {
+            "ja" => "歌詞",
+            "ko" => "가사",
+            "zh-CN" => "歌词",
+            _ => "lyrics",
+        };
+        let mut queries = vec![format!("{base} {tag}")];
+        if titles.len() > 1 || artists.len() > 1 {
+            queries.push(format!(
+                "{} {} lyrics",
+                titles.last().unwrap(),
+                artists.last().unwrap()
+            ));
+        }
+        if tag != "lyrics" {
+            queries.push(format!("{base} lyrics"));
+        }
+        queries.push(base);
+        Self {
+            titles,
+            artists,
+            queries,
+        }
+    }
+
+    pub fn rank(
+        &self,
+        title: &str,
+        channel: &str,
+        uploader: &str,
+        description: &str,
+    ) -> Option<i32> {
+        // Permit repeated bilingual credits, preserving the strict title check.
+        fn forms(v: &[String]) -> Vec<String> {
+            let mut all = v.to_vec();
+            if v.len() == 2 {
+                all.push(format!("{} {}", v[0], v[1]));
+                all.push(format!("{} {}", v[1], v[0]));
+            }
+            all
+        }
+        let titles = forms(&self.titles);
+        let artists = forms(&self.artists);
+        let mut best = None;
+        for t in &titles {
+            for a in &artists {
+                best = best.max(score(t, a, title, channel, uploader, description));
+            }
+        }
+        // Some uploads repeat the whole credit in a second script.
+        if best.is_none() && self.artists.len() == 2 && self.titles.len() == 2 {
+            for i in 0..2 {
+                let j = 1 - i;
+                let repeated = format!("{} {} {}", self.titles[i], self.artists[j], self.titles[j]);
+                best = best.max(score(
+                    &repeated,
+                    &self.artists[i],
+                    title,
+                    channel,
+                    uploader,
+                    description,
+                ));
+            }
+        }
+        best
+    }
+}
+
+fn score(
     original: &str,
     artist: &str,
     title: &str,
@@ -131,13 +259,13 @@ pub fn score(
     {
         return None;
     }
-    let song = words(original);
-    let artist = words(artist);
+    let song = words(&fold(original));
+    let artist = words(&fold(artist));
     if song.is_empty() || artist.is_empty() {
         return None;
     }
     let artist_channel = [channel, uploader].iter().any(|s| {
-        let name = words(s);
+        let name = words(&fold(s));
         name == artist
             || [" topic", " official", " vevo", "vevo", " official channel"]
                 .iter()
@@ -145,7 +273,7 @@ pub fn score(
     });
     // Accept only the expected song and artist, plus known presentation labels.
     // A substring match alone would accept sequels and same-title songs.
-    let mut t = words(title);
+    let mut t = words(&fold(title));
     let mut lyrics = false;
     for tag in [
         "official lyric video",
@@ -164,6 +292,39 @@ pub fn score(
         "가사",
         "letra",
         "lirik",
+        "romaji",
+        "romanized",
+        "romanised",
+        "romanization",
+        "pinyin",
+        "kanji",
+        "kan",
+        "sub",
+        "subtitles",
+        "hiragana",
+        "color coded",
+        "colour coded",
+        "eng sub",
+        "english subtitles",
+        "english translation",
+        "日本語",
+        "中文",
+        "中日",
+        "中字",
+        "中日字幕",
+        "日中字幕",
+        "中日歌詞",
+        "中文字幕",
+        "jpn",
+        "jp",
+        "kor",
+        "kr",
+        "chi",
+        "cn",
+        "eng",
+        "rom",
+        "han",
+        "hangul",
         "official music video",
         "official audio",
         "official video",
@@ -184,8 +345,10 @@ pub fn score(
             t = stripped.trim().to_owned();
         }
     }
-    let credited = t == format!("{artist} {song}") || t == format!("{song} {artist}");
-    if !credited && !(artist_channel && t == song) {
+    let compact = |s: &str| s.replace(' ', "");
+    let credited = compact(&t) == compact(&format!("{artist}{song}"))
+        || compact(&t) == compact(&format!("{song}{artist}"));
+    if !credited && !(artist_channel && compact(&t) == compact(&song)) {
         return None;
     }
     Some(100 + 60 * i32::from(lyrics) + 30 * i32::from(artist_channel))
@@ -201,6 +364,65 @@ mod tests {
     use super::*;
     fn rank(t: &str, c: &str) -> Option<i32> {
         score("Blue", "A Star", t, c, "", "")
+    }
+    #[test]
+    fn yomagai_search() {
+        let plan = Search::new("夜紛い", "ヨルシカ", |_, _| panic!());
+        assert!(
+            plan.queries
+                .contains(&"Yomagai Yorushika lyrics".to_string())
+        );
+        assert!(plan.queries.contains(&"夜紛い ヨルシカ 歌詞".to_string()));
+        for name in [
+            "ヨルシカ - 夜紛い (Lyrics)",
+            "ヨルシカ - 夜紛い (Yorushika - Yomagai) Lyrics [Kan/Rom/Eng]",
+            "Yorushika - Yomagai [Kanji/Romaji/Eng Lyrics]",
+            "Yorushika (ヨルシカ) - Yomagai (夜紛い) 歌詞",
+        ] {
+            assert_eq!(plan.rank(name, "Lyrics Hub", "", ""), Some(160), "{name}");
+        }
+        assert_eq!(
+            plan.rank("Yorushika - Yomagai cover Lyrics", "X", "", ""),
+            None
+        );
+        assert_eq!(plan.rank("Yomagai Lyrics", "Another Artist", "", ""), None);
+    }
+    #[test]
+    fn cjk_variants() {
+        for (title, artist, lang, r, a, video) in [
+            (
+                "星空",
+                "小雨",
+                "zh-CN",
+                "xīng kōng",
+                "xiǎo yǔ",
+                "Xiaoyu - Xingkong Lyrics",
+            ),
+            (
+                "하늘",
+                "별",
+                "ko",
+                "haneul",
+                "byeol",
+                "Byeol - Haneul (Han/Rom/Eng Lyrics)",
+            ),
+            (
+                "星空",
+                "アキ",
+                "ja",
+                "hoshizora",
+                "aki",
+                "Aki - Hoshizora Lyrics",
+            ),
+        ] {
+            let p = Search::new(title, artist, |s, l| {
+                assert_eq!(lang, l);
+                if s == title { r.into() } else { a.into() }
+            });
+            assert_eq!(p.rank(video, "X", "", ""), Some(160));
+            let offline = Search::new(title, artist, |_, _| String::new());
+            assert!(offline.rank(title, artist, "", "").is_some());
+        }
     }
     #[test]
     fn premium_and_other_failures() {

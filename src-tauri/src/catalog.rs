@@ -673,7 +673,7 @@ pub(crate) fn download_for_playback(
 // Bindings are stored per application installation and keyed by the original song ID.
 use crate::youtube_match;
 
-fn alternative_score(song: &Song, entry: &Value, inspected: bool) -> Option<i32> {
+fn alternative_score(plan: &youtube_match::Search, entry: &Value, inspected: bool) -> Option<i32> {
     let field = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or("");
     if !youtube_match::eligible(field("availability"), field("live_status"), inspected)
         || entry["is_live"].as_bool() == Some(true)
@@ -681,9 +681,7 @@ fn alternative_score(song: &Song, entry: &Value, inspected: bool) -> Option<i32>
     {
         return None;
     }
-    youtube_match::score(
-        &song.title,
-        youtube_match::artist(&song.detail),
+    plan.rank(
         field("title"),
         field("channel"),
         field("uploader"),
@@ -693,9 +691,13 @@ fn alternative_score(song: &Song, entry: &Value, inspected: bool) -> Option<i32>
 
 // Flat search often omits availability and description. Inspect the actual
 // video without playing it before handing any new ID to the existing player.
-fn inspect_alternative(tools: &std::path::Path, song: &Song, id: &str) -> bool {
+fn inspect_alternative(
+    tools: &std::path::Path,
+    plan: &youtube_match::Search,
+    id: &str,
+) -> Result<(), &'static str> {
     let Some((bin, js)) = resolve_ytdlp_command(tools) else {
-        return false;
+        return Err("yt-dlp unavailable");
     };
     let mut cmd = std::process::Command::new(bin);
     crate::hide_console_window(&mut cmd).args([
@@ -719,34 +721,39 @@ fn inspect_alternative(tools: &std::path::Path, song: &Song, id: &str) -> bool {
     cmd.arg("--")
         .arg(format!("https://www.youtube.com/watch?v={id}"));
     let Some(out) = run_ytdlp_limited(cmd, Duration::from_secs(12), 8_000_000) else {
-        return false;
+        return Err("verification timeout");
     };
     if !out.status.success() || out.stdout.len() > 8_000_000 {
-        return false;
+        return Err("metadata request failed");
     }
     let Ok(entry) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return false;
+        return Err("invalid video metadata");
     };
-    entry["id"].as_str() == Some(id) && alternative_score(song, &entry, true).is_some()
+    if entry["id"].as_str() != Some(id) {
+        return Err("video ID changed");
+    }
+    if entry["availability"].as_str() != Some("public") {
+        return Err("public status not confirmed");
+    }
+    if alternative_score(plan, &entry, true).is_none() {
+        return Err("metadata or version mismatch");
+    }
+    Ok(())
 }
 
-fn youtube_alternative_ids(app: &AppHandle, song: &Song) -> Result<Vec<String>, String> {
+fn youtube_alternative_ids(
+    app: &AppHandle,
+    song: &Song,
+    plan: &youtube_match::Search,
+) -> Result<Vec<String>, String> {
     let tools = audio_tools(app)?;
     let (ytdlp_bin, qjs_bin) = resolve_ytdlp_command(&tools)
         .ok_or_else(|| "yt-dlp is unavailable; cannot search for an alternative".to_owned())?;
-    let artist = youtube_match::artist(&song.detail);
-    if artist.is_empty() || song.title.trim().is_empty() {
-        return Err("Cannot confidently match a song without its title and artist".into());
-    }
-    let query_base = format!("{} {}", song.title.trim(), artist);
-    let queries = [
-        format!("ytsearch12:{} lyrics", query_base),
-        format!("ytsearch12:{}", query_base),
-    ];
     let mut ranked: Vec<(i32, String)> = Vec::new();
     let mut seen = HashSet::new();
 
-    for query in queries {
+    for term in &plan.queries {
+        let query = format!("ytsearch12:{term}");
         let mut command = std::process::Command::new(&ytdlp_bin);
         crate::hide_console_window(&mut command).args([
             "--ignore-config",
@@ -796,7 +803,7 @@ fn youtube_alternative_ids(app: &AppHandle, song: &Song) -> Result<Vec<String>, 
             if id == song.id {
                 continue;
             }
-            let Some(score) = alternative_score(song, &entry, false) else {
+            let Some(score) = alternative_score(plan, &entry, false) else {
                 continue;
             };
             if seen.insert(id.to_owned()) {
@@ -858,11 +865,20 @@ pub(crate) fn download_youtube_alternative(
         return Ok(path);
     }
 
-    let candidates = youtube_alternative_ids(app, song)?;
+    let artist = youtube_match::artist(&song.detail);
+    if artist.is_empty() || song.title.trim().is_empty() {
+        return Err("Cannot confidently match a song without its title and artist".into());
+    }
+    let plan = youtube_match::Search::new(
+        &song.title,
+        artist,
+        crate::lyrics_extra::romanize_search_field,
+    );
+    let candidates = youtube_alternative_ids(app, song, &plan)?;
     let mut failures = Vec::new();
     for alternative_id in candidates.into_iter().take(4) {
-        if !inspect_alternative(&tools, song, &alternative_id) {
-            failures.push(format!("{alternative_id}: unverified public match"));
+        if let Err(reason) = inspect_alternative(&tools, &plan, &alternative_id) {
+            failures.push(format!("{alternative_id}: {reason}"));
             continue;
         }
         match prepare_song(&cache, tools.clone(), &alternative_id, None) {
@@ -1795,13 +1811,18 @@ mod tests {
             detail: "Song • A Star • Album".into(),
             cover: "old".into(),
         };
+        let plan = youtube_match::Search::new(
+            &song.title,
+            youtube_match::artist(&song.detail),
+            |_, _| unreachable!(),
+        );
         let mut video = json!({"title": "A Star - Blue (Lyrics)", "channel": "Channel"});
-        assert_eq!(alternative_score(&song, &video, false), Some(160));
-        assert_eq!(alternative_score(&song, &video, true), None);
+        assert_eq!(alternative_score(&plan, &video, false), Some(160));
+        assert_eq!(alternative_score(&plan, &video, true), None);
         video["availability"] = json!("public");
-        assert_eq!(alternative_score(&song, &video, true), Some(160));
+        assert_eq!(alternative_score(&plan, &video, true), Some(160));
         video["description"] = json!("My cover of the original");
-        assert_eq!(alternative_score(&song, &video, true), None);
+        assert_eq!(alternative_score(&plan, &video, true), None);
     }
 
     #[test]

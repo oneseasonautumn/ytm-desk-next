@@ -1564,7 +1564,7 @@
             <button use:prefetchSong={isOffline || isWeakNetwork ? null : song.id} use:contextTrigger={() => coords => showTrackContextMenu(coords, song)} disabled={busy} onclick={() => onqueue(filteredDetailTracks, 'play', i)}>
               <small>{i + 1}</small>
               <span class="song-cover"><Artwork item={song} fallback={detail} /></span>
-              <strong class="detail-track-title">{song.title}{#if isDownloaded}<span class="offline-badge"><CheckCircle2 size={11} /> {t('已离线')}</span>{/if}</strong>
+              <strong class="detail-track-title"><span class="detail-title-text">{song.title}</span>{#if isDownloaded}<span class="offline-badge"><CheckCircle2 size={11} /> {t('已离线')}</span>{/if}</strong>
               {#if song.detail && onopenartist}
                 <span
                   class="artist-span-link"
@@ -3780,7 +3780,15 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  li button > :global(svg) { flex: none; }
+  li .detail-title-text {
+    max-width: 100%;
+    min-width: 0;
+    font: inherit;
+    color: inherit;
+  }
   .detail-track-title {
+    min-width: 0;
     display: inline-flex;
     align-items: center;
     gap: 6px;
