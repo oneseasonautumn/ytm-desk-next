@@ -436,8 +436,16 @@ pub(crate) fn audio_host(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn run_ytdlp_with_timeout(
+    command: std::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    run_ytdlp_limited(command, timeout, 64 * 1024)
+}
+
+fn run_ytdlp_limited(
     mut command: std::process::Command,
     timeout: Duration,
+    limit: u64,
 ) -> Option<std::process::Output> {
     use std::io::Read;
     command
@@ -449,7 +457,7 @@ fn run_ytdlp_with_timeout(
     let out_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = out_pipe {
-            let _ = r.by_ref().take(64 * 1024).read_to_end(&mut buf);
+            let _ = r.by_ref().take(limit + 1).read_to_end(&mut buf);
         }
         buf
     });
@@ -658,6 +666,248 @@ pub(crate) fn download_for_playback(
             );
             Err(first_err)
         }
+    }
+}
+
+// --- Public YouTube alternative fallback ---
+// Bindings are stored per application installation and keyed by the original song ID.
+use crate::youtube_match;
+
+fn alternative_score(song: &Song, entry: &Value, inspected: bool) -> Option<i32> {
+    let field = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or("");
+    if !youtube_match::eligible(field("availability"), field("live_status"), inspected)
+        || entry["is_live"].as_bool() == Some(true)
+        || entry["age_limit"].as_u64().unwrap_or(0) >= 18
+    {
+        return None;
+    }
+    youtube_match::score(
+        &song.title,
+        youtube_match::artist(&song.detail),
+        field("title"),
+        field("channel"),
+        field("uploader"),
+        field("description"),
+    )
+}
+
+// Flat search often omits availability and description. Inspect the actual
+// video without playing it before handing any new ID to the existing player.
+fn inspect_alternative(tools: &std::path::Path, song: &Song, id: &str) -> bool {
+    let Some((bin, js)) = resolve_ytdlp_command(tools) else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(bin);
+    crate::hide_console_window(&mut cmd).args([
+        "--ignore-config",
+        "--no-playlist",
+        "--skip-download",
+        "--dump-single-json",
+        "--no-warnings",
+        "--socket-timeout",
+        "6",
+        "--retries",
+        "0",
+    ]);
+    if let Some(js) = js {
+        cmd.arg("--js-runtimes")
+            .arg(format!("quickjs:{}", js.display()));
+    }
+    if let Some(proxy) = crate::settings_tools::current_proxy() {
+        cmd.args(["--proxy", &proxy]);
+    }
+    cmd.arg("--")
+        .arg(format!("https://www.youtube.com/watch?v={id}"));
+    let Some(out) = run_ytdlp_limited(cmd, Duration::from_secs(12), 8_000_000) else {
+        return false;
+    };
+    if !out.status.success() || out.stdout.len() > 8_000_000 {
+        return false;
+    }
+    let Ok(entry) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return false;
+    };
+    entry["id"].as_str() == Some(id) && alternative_score(song, &entry, true).is_some()
+}
+
+fn youtube_alternative_ids(app: &AppHandle, song: &Song) -> Result<Vec<String>, String> {
+    let tools = audio_tools(app)?;
+    let (ytdlp_bin, qjs_bin) = resolve_ytdlp_command(&tools)
+        .ok_or_else(|| "yt-dlp is unavailable; cannot search for an alternative".to_owned())?;
+    let artist = youtube_match::artist(&song.detail);
+    if artist.is_empty() || song.title.trim().is_empty() {
+        return Err("Cannot confidently match a song without its title and artist".into());
+    }
+    let query_base = format!("{} {}", song.title.trim(), artist);
+    let queries = [
+        format!("ytsearch12:{} lyrics", query_base),
+        format!("ytsearch12:{}", query_base),
+    ];
+    let mut ranked: Vec<(i32, String)> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for query in queries {
+        let mut command = std::process::Command::new(&ytdlp_bin);
+        crate::hide_console_window(&mut command).args([
+            "--ignore-config",
+            "--no-warnings",
+            "--no-progress",
+            "--flat-playlist",
+            "--dump-single-json",
+            "--skip-download",
+            "--socket-timeout",
+            "10",
+            "--retries",
+            "1",
+        ]);
+        if let Some(qjs) = &qjs_bin {
+            command
+                .arg("--js-runtimes")
+                .arg(format!("quickjs:{}", qjs.display()));
+        }
+        if let Some(proxy) = crate::settings_tools::current_proxy() {
+            command.args(["--proxy", &proxy]);
+        }
+        command.arg("--").arg(&query);
+
+        let Some(output) = run_ytdlp_limited(command, Duration::from_secs(20), 2_000_000) else {
+            continue;
+        };
+        if !output.status.success() || output.stdout.len() > 2_000_000 {
+            continue;
+        }
+        let Ok(data) = serde_json::from_slice::<Value>(&output.stdout) else {
+            continue;
+        };
+        let entries = data
+            .get("entries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        for entry in entries {
+            let Some(id) = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_id(id))
+            else {
+                continue;
+            };
+            if id == song.id {
+                continue;
+            }
+            let Some(score) = alternative_score(song, &entry, false) else {
+                continue;
+            };
+            if seen.insert(id.to_owned()) {
+                ranked.push((score, id.to_owned()));
+            }
+        }
+    }
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    if ranked.is_empty() {
+        return Err("No matching public YouTube alternative was found".to_owned());
+    }
+    Ok(ranked.into_iter().map(|(_, id)| id).collect())
+}
+
+fn youtube_binding_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("youtube-fallback-bindings-v2.json"))
+}
+
+fn load_youtube_binding(app: &AppHandle, song_id: &str) -> Option<String> {
+    let contents = std::fs::read_to_string(youtube_binding_file(app).ok()?).ok()?;
+    let bindings: HashMap<String, String> = serde_json::from_str(&contents).ok()?;
+    bindings.get(song_id).filter(|id| valid_id(id)).cloned()
+}
+
+fn save_youtube_binding(app: &AppHandle, song_id: &str, video_id: &str) -> Result<(), String> {
+    if !valid_id(song_id) || !valid_id(video_id) {
+        return Err("Invalid YouTube fallback binding".to_owned());
+    }
+    let path = youtube_binding_file(app)?;
+    let mut bindings: HashMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    bindings.insert(song_id.to_owned(), video_id.to_owned());
+    let json = serde_json::to_vec_pretty(&bindings).map_err(|e| e.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, &path).or_else(|_| {
+        std::fs::copy(&temp, &path).map(|_| ())?;
+        std::fs::remove_file(&temp)
+    }).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn download_youtube_alternative(
+    app: &AppHandle,
+    song: &Song,
+) -> Result<PathBuf, String> {
+    if crate::desktop_settings::is_offline_mode(app) {
+        return Err("Offline mode cannot search for a new YouTube alternative".to_owned());
+    }
+    let cache = app.state::<OnlineCache>();
+    let tools = audio_tools(app)?;
+
+    if let Some(path) = cached_alternative(app, song) {
+        return Ok(path);
+    }
+
+    let candidates = youtube_alternative_ids(app, song)?;
+    let mut failures = Vec::new();
+    for alternative_id in candidates.into_iter().take(4) {
+        if !inspect_alternative(&tools, song, &alternative_id) {
+            failures.push(format!("{alternative_id}: unverified public match"));
+            continue;
+        }
+        match prepare_song(&cache, tools.clone(), &alternative_id, None) {
+            Ok(path) => {
+                // Saving is best-effort; a successful playback should not fail because
+                // the app-data directory cannot be written.
+                let _ = save_youtube_binding(app, &song.id, &alternative_id);
+                return Ok(path);
+            }
+            Err(error) => failures.push(format!("{alternative_id}: {error}")),
+        }
+    }
+    Err(format!(
+        "All matching public YouTube alternatives failed: {}",
+        failures.join(" | ")
+    ))
+}
+
+// Resolve only the audio path. Queue keys and Song metadata stay original.
+pub(crate) fn cached_alternative(app: &AppHandle, song: &Song) -> Option<PathBuf> {
+    let id = load_youtube_binding(app, &song.id)?;
+    if id == song.id {
+        return None;
+    }
+    let path = app
+        .state::<OnlineCache>()
+        .directory
+        .join(format!("{id}.m4a"));
+    path.metadata()
+        .ok()
+        .filter(|m| m.is_file() && m.len() > 0)
+        .map(|_| path)
+}
+
+pub(crate) fn download_with_youtube_fallback(
+    app: &AppHandle,
+    song: &Song,
+    direct_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    match download_for_playback(app, &song.id, direct_url) {
+        Ok(path) => Ok(path),
+        Err(original_error) if !youtube_match::allow_search(&original_error) => Err(original_error),
+        Err(original_error) => download_youtube_alternative(app, song).map_err(|fallback_error| {
+            format!("{original_error} · YouTube fallback failed: {fallback_error}")
+        }),
     }
 }
 
@@ -1336,10 +1586,11 @@ pub(crate) fn queue_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
 
 fn prepare_playback(
     app: &AppHandle,
-    id: &str,
+    song: &Song,
     path: &std::path::Path,
     reuse_resident_mpv: bool,
 ) -> Result<Option<crate::native_audio::Session>, String> {
+    let id = song.id.as_str();
     let has_local = path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
         || cached_disk_audio(app, id).is_some();
     if has_local {
@@ -1373,7 +1624,8 @@ fn prepare_playback(
         .as_ref()
         .filter(|s| !s.is_hls && !s.is_opus)
         .map(|s| s.url.as_str());
-    download_for_playback(app, id, direct_url)?;
+    // Route failed online downloads through the YouTube fallback handler.
+    download_with_youtube_fallback(app, song, direct_url)?;
     Ok(None)
 }
 
@@ -1449,7 +1701,7 @@ pub(crate) async fn queue_collection(
             if let Some(prepared) = player.claim_prepared(path) {
                 Some(prepared)
             } else {
-                prepare_playback(&app, &song.id, path, player.has_resident_mpv())?
+                prepare_playback(&app, song, path, player.has_resident_mpv())?
             }
         } else {
             None
@@ -1510,13 +1762,14 @@ pub(crate) async fn play_song(
     };
     let app_for_enrich = app.clone();
     let id = song.id.clone();
+    let prep_song = song.clone();
     let player = playback.clone();
     let (path, session) = tauri::async_runtime::spawn_blocking(move || {
         let path = queue_path(&app, &id)?;
         let session = if let Some(prepared) = player.claim_prepared(&path) {
             Some(prepared)
         } else {
-            prepare_playback(&app, &id, &path, player.has_resident_mpv())?
+            prepare_playback(&app, &prep_song, &path, player.has_resident_mpv())?
         };
         Ok::<_, String>((path, session))
     })
@@ -1534,6 +1787,23 @@ pub(crate) async fn play_song(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fallback_requires_public_metadata_after_inspection() {
+        let song = Song {
+            id: "original000".into(),
+            title: "Blue".into(),
+            detail: "Song • A Star • Album".into(),
+            cover: "old".into(),
+        };
+        let mut video = json!({"title": "A Star - Blue (Lyrics)", "channel": "Channel"});
+        assert_eq!(alternative_score(&song, &video, false), Some(160));
+        assert_eq!(alternative_score(&song, &video, true), None);
+        video["availability"] = json!("public");
+        assert_eq!(alternative_score(&song, &video, true), Some(160));
+        video["description"] = json!("My cover of the original");
+        assert_eq!(alternative_score(&song, &video, true), None);
+    }
+
     #[test]
     fn refreshes_only_after_a_media_403() {
         let mut attempts = Vec::new();

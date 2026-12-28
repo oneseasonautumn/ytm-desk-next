@@ -77,7 +77,6 @@
     onCancelDownload,
     onOpenOfflineLibrary,
     accountProfile = { name: '', avatar: '' },
-    guestMode = false,
     translate: t = (s: string) => s,
   }: {
     history: Entry[];
@@ -103,7 +102,6 @@
     onCancelDownload?: () => void;
     onOpenOfflineLibrary?: () => void;
     accountProfile?: { name: string; avatar: string };
-    guestMode?: boolean;
     translate?: Translate;
   } = $props();
 
@@ -116,14 +114,7 @@
     homeStatus = $state('');
   let preferAccount = $state(false),
     showGuest = $state(false);
-  const guestFeed = $derived(guestMode || !preferAccount || showGuest);
-  let lastGuestMode = false;
-  $effect(() => {
-    if (guestMode && !lastGuestMode) {
-      void reloadGuestShelves();
-    }
-    lastGuestMode = guestMode;
-  });
+  const guestFeed = $derived(!preferAccount || showGuest);
   let requestId = 0;
 
   // User greeting & nickname
@@ -548,42 +539,7 @@
     }
   }
 
-  let accountLoggedOut = false;
-
-  function resetAccountFeedState(clearLibrary: boolean) {
-    accountShelves = [];
-    extraMixes = [];
-    fullMixes = [];
-    extraFeatured = [];
-    extraAlbums = [];
-    extraRecShelves = [];
-    releases = [];
-    fullReleases = [];
-    playlistSeedTracks = [];
-    peekedLibraryId = '';
-    dailyRadioTracks = [];
-    lastDailySig = '';
-    dailyOffset = 0;
-    communityCards = [];
-    lastCommunityQuery = '';
-    communityPreviews = {};
-    communityStarted.clear();
-    preferAccount = false;
-    showGuest = false;
-    homeStatus = '';
-    if (clearLibrary) {
-      library = [];
-      snapshotTracks = {};
-    }
-    try {
-      localStorage.removeItem('account-home-enabled');
-    } catch {}
-    if (isTauri()) {
-      const snapshot = clearLibrary ? { homeShelves: [], playlists: [] } : { homeShelves: [] };
-      void invoke('save_offline_library_snapshot', { snapshot }).catch(() => {});
-    }
-  }
-
+  let accountRetryDone = false;
   async function refreshAccount() {
     if (isOffline) {
       homeStatus = '';
@@ -602,7 +558,6 @@
       const shelves = await invoke<Shelf[]>('account_home');
       if (id === requestId) {
         if (shelves.length) {
-          accountLoggedOut = false;
           accountShelves = shelves;
           preferAccount = true;
           if (!isWeakNetwork) void supplements(id, shelves);
@@ -612,21 +567,13 @@
           try {
             localStorage.setItem('account-home-enabled', '1');
           } catch {}
-          homeStatus = '';
-        } else {
-          // account_home returns [] (no error) only when no embedded YouTube Music account session exists.
-          const hadAccountView = preferAccount || accountShelves.length > 0;
-          accountLoggedOut = true;
-          let hasBrowserLists = false;
-          try {
-            const raw = JSON.parse(localStorage.getItem('browser-library:lists') ?? '[]');
-            hasBrowserLists = Array.isArray(raw) && raw.length > 0;
-          } catch {}
-          resetAccountFeedState(!hasBrowserLists);
-          if (hadAccountView || (!nativeHome.length && !nativeExplore.length)) {
-            void reloadGuestShelves();
-          }
+        } else if (!accountRetryDone && !accountShelves.length) {
+          accountRetryDone = true;
+          setTimeout(() => {
+            if (!accountShelves.length && !refreshing && !isOffline) void refreshAccount();
+          }, 3000);
         }
+        homeStatus = shelves.length || accountShelves.length || !preferAccount ? '' : '账号推荐暂未加载。请检查应用内登录状态。';
       }
     } catch (e) {
       if (id === requestId) {
@@ -638,77 +585,18 @@
     }
   }
 
-  async function reloadGuestShelves() {
-    if (isOffline) return;
-    started.clear();
-    fetched = {};
-    remote = {};
-    errors = {};
-    nativeHome = [];
-    nativeExplore = [];
-    ready = false;
-    const id = requestId;
-    async function loadOne(explore: boolean) {
-      try {
-        const shelves = await invoke<Shelf[]>('browse_shelves', { explore });
-        if (id !== requestId) return;
-        if (explore) nativeExplore = shelves;
-        else nativeHome = shelves;
-        for (const shelf of shelves) {
-          const key = nativeKeys(shelf);
-          if (key && (!explore || !remote[key])) remote[key] = shelf.items;
-        }
-      } catch {}
-    }
-    await Promise.all([loadOne(false), loadOne(true)]);
-    if (id === requestId) ready = true;
-  }
-
   export function libraryChanged(rows: Card[], embedded: boolean) {
     library = rows.map(c => ({ ...c, kind: 'playlist', id: 'VL' + c.id }));
     accountShelves = [];
-    extraMixes = [];
-    fullMixes = [];
-    extraFeatured = [];
-    extraAlbums = [];
-    extraRecShelves = [];
-    releases = [];
-    fullReleases = [];
-    playlistSeedTracks = [];
-    peekedLibraryId = '';
-    dailyRadioTracks = [];
-    lastDailySig = '';
-    dailyOffset = 0;
-    communityCards = [];
-    lastCommunityQuery = '';
-    communityPreviews = {};
-    communityStarted.clear();
-    mixesViewOpen = false;
-    releasesViewOpen = false;
-    expanded = '';
-    activeMood = 'all';
-    exhausted = false;
-    accountContinuationsDone = false;
-    moreBatchIndex = 0;
     requestId++;
     homeStatus = '';
     if (embedded) {
-      accountLoggedOut = false;
       preferAccount = true;
       showGuest = false;
       try {
         localStorage.setItem('account-home-enabled', '1');
       } catch {}
       void refreshAccount();
-    } else if (rows.length === 0) {
-      accountLoggedOut = true;
-      preferAccount = false;
-      showGuest = true;
-      try {
-        localStorage.removeItem('account-home-enabled');
-      } catch {}
-      resetAccountFeedState(true);
-      void reloadGuestShelves();
     }
   }
 
@@ -994,23 +882,22 @@
       }));
     } catch {}
     try {
-      preferAccount = localStorage.getItem('account-home-enabled') === '1';
+      preferAccount = localStorage.getItem('account-home-enabled') === '1' || library.length > 0;
     } catch {}
     if (isTauri()) {
       void invoke<OfflineSnapshot>('load_offline_library_snapshot')
         .then(snap => {
-          if (accountLoggedOut) return;
           if (snap?.playlistTracks && typeof snap.playlistTracks === 'object') {
             snapshotTracks = snap.playlistTracks;
           }
-          if (!library.length && (preferAccount || isOffline) && Array.isArray(snap?.playlists) && snap.playlists.length) {
+          if (!library.length && Array.isArray(snap?.playlists) && snap.playlists.length) {
             library = snap.playlists.map(c => ({
               ...c,
               kind: 'playlist',
               id: c.id.startsWith('VL') ? c.id : 'VL' + c.id,
             }));
           }
-          if (!accountShelves.length && (preferAccount || isOffline) && Array.isArray(snap?.homeShelves) && snap.homeShelves.length) {
+          if (!accountShelves.length && Array.isArray(snap?.homeShelves) && snap.homeShelves.length) {
             accountShelves = snap.homeShelves;
           }
         })
@@ -1782,7 +1669,6 @@
           >
             <RefreshCw size={17} />
           </button>
-          {#if !guestMode}
           <button
             class="pill-subtle"
             aria-pressed={showGuest}
@@ -1790,7 +1676,6 @@
           >
             {t(showGuest ? '账号推荐' : '游客推荐')}
           </button>
-          {/if}
         {/if}
       </div>
     </div>
@@ -1919,12 +1804,8 @@
       </div>
     {/if}
 
-    {#if guestMode}
-      <p class="status-note">{t('游客模式已开启：当前展示公共推荐，不记录听歌与搜索历史')}</p>
-    {:else if showGuest}
-      <p class="status-note">{t('正在浏览游客推荐')}</p>
-    {/if}
-    {#if homeStatus && !showGuest && !guestMode}<p class="status-note" role="status">{t(homeStatus)}</p>{/if}
+    {#if showGuest}<p class="status-note">{t('正在浏览游客推荐')}</p>{/if}
+    {#if homeStatus && !showGuest}<p class="status-note" role="status">{t(homeStatus)}</p>{/if}
 
     <!-- Mixed for You Full Grid View -->
     {#if mixesViewOpen}

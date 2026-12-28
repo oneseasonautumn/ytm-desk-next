@@ -82,8 +82,8 @@
 
   const releases = [
     {
-      ver: '1.1.7',
-      date: '26 Dec 2026',
+      ver: '1.1.8',
+      date: '28 Dec 2026',
       current: true,
       sections: [
         {

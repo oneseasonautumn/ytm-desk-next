@@ -1,0 +1,23 @@
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 4b47efa1a7c8913cc0d4a83a5e1ead132e468e6f..0000000000000000000000000000000000000000 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -39,6 +39,17 @@ use playback::{Command, Playback, Snapshot};
+ use std::path::PathBuf;
+ use tauri::State;
+
++#[inline]
++pub(crate) fn hide_console_window(
++    cmd: &mut std::process::Command,
++) -> &mut std::process::Command {
++    #[cfg(target_os = "windows")]
++    {
++        use std::os::windows::process::CommandExt;
++        cmd.creation_flags(0x08000000);
++    }
++    cmd
++}
++
+ #[tauri::command]
+ async fn playback_state(
+     playback: State<'_, Playback>,
