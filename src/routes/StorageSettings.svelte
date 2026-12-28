@@ -20,12 +20,6 @@
   let {
     smart,
     setSmart,
-    smartMaxTracks = 100,
-    setSmartMaxTracks,
-    smartIncludeFavorites = true,
-    setSmartIncludeFavorites,
-    smartRunning = false,
-    onRunSmartNow,
     addFiles,
     busy = false,
     lyricsUsage,
@@ -40,12 +34,6 @@
   }: {
     smart: boolean;
     setSmart: (value: boolean) => void;
-    smartMaxTracks?: number;
-    setSmartMaxTracks?: (value: number) => void;
-    smartIncludeFavorites?: boolean;
-    setSmartIncludeFavorites?: (value: boolean) => void;
-    smartRunning?: boolean;
-    onRunSmartNow?: () => void;
     addFiles: () => Promise<void> | void;
     busy?: boolean;
     lyricsUsage?: { tracks: number; bytes: number };
@@ -416,11 +404,11 @@
     </div>
   </div>
 
-  <!-- Smart Downloads toggle & controls -->
+  <!-- Smart Downloads toggle -->
   <label class="setting-row">
     <span>
       <strong>{t('智能离线下载（Smart Downloads）')}</strong>
-      <small>{t(`网络良好时自动静默离线保存常听与收藏歌曲，支持最高 ${smartMaxTracks} 首 / 2 GiB 上限（当前已用 ${breakdown ? formatSize(breakdown.offlineBytes) : '…'}）。`)}</small>
+      <small>{t(`播放期间自动静默离线保存常听歌曲，本地缓存上限 1 GiB（当前已用 ${breakdown ? formatSize(breakdown.offlineBytes) : '…'}）。`)}</small>
     </span>
     <input
       type="checkbox"
@@ -429,52 +417,6 @@
       onchange={e => setSmart(e.currentTarget.checked)}
     />
   </label>
-  {#if smart}
-    <div class="storage-card" style="margin-top:-4px;margin-bottom:12px">
-      <div class="usage-list">
-        <div class="usage-row">
-          <div class="usage-main">
-            <div class="usage-title">
-              <strong>{t('智能下载曲目上限')}</strong>
-              <div class="inline-actions">
-                {#each [50, 100, 200, 500] as cap}
-                  <button
-                    class="mini-pill"
-                    style={smartMaxTracks === cap ? 'background:var(--accent);color:var(--on-accent);border-color:transparent' : ''}
-                    onclick={() => setSmartMaxTracks?.(cap)}
-                  >
-                    {cap} {t('首')}
-                  </button>
-                {/each}
-              </div>
-            </div>
-            <small>{t('超过上限或 2 GiB 磁盘限额后自动停止新增缓存，弱网与离线状态下自动暂停。')}</small>
-          </div>
-        </div>
-        <div class="usage-row">
-          <div class="usage-main">
-            <div class="usage-title">
-              <strong>{t('优先缓存已收藏歌曲')}</strong>
-              <div class="inline-actions">
-                <input
-                  type="checkbox"
-                  role="switch"
-                  checked={smartIncludeFavorites}
-                  onchange={e => setSmartIncludeFavorites?.(e.currentTarget.checked)}
-                />
-                {#if onRunSmartNow}
-                  <button class="mini-pill" disabled={smartRunning || offlineMode || !isOnline} onclick={onRunSmartNow}>
-                    <Download size={12} /> {t(smartRunning ? '正在智能下载…' : '立即执行智能下载')}
-                  </button>
-                {/if}
-              </div>
-            </div>
-            <small>{t('除常听记录外，优先将「已收藏」曲目离线缓存以便断网畅听。')}</small>
-          </div>
-        </div>
-      </div>
-    </div>
-  {/if}
 
   <h3 class="settings-group-title">{t('数据库备份与歌单导入')}</h3>
   <div class="storage-card">

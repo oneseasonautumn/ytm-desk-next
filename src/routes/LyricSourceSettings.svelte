@@ -115,7 +115,7 @@
   const translationNames: Record<string, string> = {
     netease: '网易云音乐译文',
     ai: 'AI 大模型翻译',
-    google: 'Bing / Google 翻译（兜底）',
+    google: 'Google 翻译（兜底）',
   };
 
   function moveTranslationPriority(idx: number, delta: -1 | 1) {
@@ -129,41 +129,8 @@
   let aiKeyDraft = $state('');
   let aiMsg = $state('');
   let aiBusy = $state(false);
-  type BetterAuthStatus = {
-    authorized: boolean;
-    expiresAtMs: number;
-    autoVerifyDaily?: boolean;
-    lastVerifiedDate?: string | null;
-  };
-  type DailyVerifyResult = {
-    status: 'verified' | 'already_today' | 'skipped_offline' | 'disabled' | 'cooldown' | 'failed';
-    date: string | null;
-    message: string | null;
-    authorized: boolean;
-    expiresAtMs: number;
-  };
-  let betterAuth = $state<BetterAuthStatus>({
-    authorized: false,
-    expiresAtMs: 0,
-    autoVerifyDaily: true,
-    lastVerifiedDate: null,
-  });
+  let betterAuth = $state<{ authorized: boolean; expiresAtMs: number }>({ authorized: false, expiresAtMs: 0 });
   let betterBusy = $state(false);
-  let betterAutoBusy = $state(false);
-
-  function localTodayStr(): string {
-    const d = new Date();
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  }
-  const betterVerifiedLabel = $derived.by(() => {
-    const dt = betterAuth.lastVerifiedDate;
-    if (!dt) return t('未验证');
-    if (dt === localTodayStr()) return `${t('今日已验证')} (${dt})`;
-    return t(`上次验证：${dt}`);
-  });
   let cacheManagerOpen = $state(false);
   const orderedIds = $derived(settings.order.filter(id => Boolean(lyricSources[id])));
 
@@ -182,19 +149,11 @@
         if (s) aiCfg = s;
       })
       .catch(() => {});
-    void invoke<BetterAuthStatus>('better_lyrics_status')
+    void invoke<{ authorized: boolean; expiresAtMs: number }>('better_lyrics_status')
       .then(s => {
-        if (s) betterAuth = { ...betterAuth, ...s };
+        if (s) betterAuth = s;
       })
       .catch(() => {});
-    const onBetterUpdated = () => {
-      void invoke<BetterAuthStatus>('better_lyrics_status')
-        .then(s => {
-          if (s) betterAuth = { ...betterAuth, ...s };
-        })
-        .catch(() => {});
-    };
-    window.addEventListener('ytm-better-lyrics-updated', onBetterUpdated);
     void invoke<NowWidgetStatus>('now_widget_status')
       .then(s => {
         if (s) nowWidget = s;
@@ -218,7 +177,6 @@
     return () => {
       unlistenOverlay?.();
       unlistenWidget?.();
-      window.removeEventListener('ytm-better-lyrics-updated', onBetterUpdated);
     };
   });
 
@@ -334,42 +292,14 @@
     }
   }
 
-  async function toggleBetterLyricsDailyAuto(enabled: boolean) {
-    betterAutoBusy = true;
-    try {
-      const saved = await invoke<boolean>('set_better_lyrics_daily_auto', { enabled });
-      betterAuth = { ...betterAuth, autoVerifyDaily: saved };
-    } catch (e) {
-      aiMsg = String(e);
-    } finally {
-      betterAutoBusy = false;
-    }
-  }
-
   async function verifyBetterLyrics() {
     betterBusy = true;
     aiMsg = '已在系统默认浏览器打开 Better Lyrics 官方验证页，请在页面内完成验证后返回…';
     try {
-      const res = await invoke<DailyVerifyResult>('ensure_daily_better_lyrics_verify', { force: true });
-      const st = await invoke<BetterAuthStatus>('better_lyrics_status').catch(() => null);
-      if (st) {
-        betterAuth = { ...betterAuth, ...st };
-      } else {
-        betterAuth = {
-          ...betterAuth,
-          authorized: res.authorized,
-          expiresAtMs: res.expiresAtMs,
-          lastVerifiedDate: res.date ?? betterAuth.lastVerifiedDate,
-        };
-      }
-      if (res.status === 'verified') {
-        aiMsg = 'Better Lyrics 验证成功！已安全保存授权令牌并自动刷新高阶逐字歌词。';
-        window.dispatchEvent(new CustomEvent('ytm-lyrics-refresh'));
-      } else if (res.status === 'already_today') {
-        aiMsg = '今日已完成验证，无需重复操作。';
-      } else if (res.message) {
-        aiMsg = res.message;
-      }
+      const res = await invoke<{ authorized: boolean; expiresAtMs: number }>('better_lyrics_auth');
+      betterAuth = res;
+      aiMsg = 'Better Lyrics 验证成功！已安全保存授权令牌并自动刷新高阶逐字歌词。';
+      window.dispatchEvent(new CustomEvent('ytm-lyrics-refresh'));
     } catch (e) {
       aiMsg = String(e);
     } finally {
@@ -952,23 +882,9 @@
     {/if}
     <button class="pill-btn" type="button" disabled={betterBusy} onclick={() => void verifyBetterLyrics()}>
       <ShieldCheck size={14} />
-      <span>{t(betterBusy ? '等待浏览器验证…' : '立即验证')}</span>
+      <span>{t(betterBusy ? '等待浏览器验证…' : betterAuth.authorized ? 'Better Lyrics 已验证 ✓（重验）' : '在浏览器验证 Better Lyrics')}</span>
     </button>
   </div>
-
-  <label class="setting-row better-daily-row">
-    <span>
-      <strong>{t('每日自动验证 Better Lyrics')}</strong>
-      <small>{t('每天首次启动或跨日时自动检查并刷新 Better Lyrics 授权（离线时自动跳过）。')} · {betterVerifiedLabel}</small>
-    </span>
-    <input
-      type="checkbox"
-      role="switch"
-      checked={betterAuth.autoVerifyDaily ?? true}
-      disabled={betterAutoBusy}
-      onchange={e => void toggleBetterLyricsDailyAuto(e.currentTarget.checked)}
-    />
-  </label>
   {#if aiMsg}<p class="settings-message" role="status">{t(aiMsg)}</p>{/if}
 </div>
 

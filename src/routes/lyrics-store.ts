@@ -15,12 +15,10 @@ export interface LyricSourceDef {
 }
 
 export const lyricSources: Record<string, LyricSourceDef> = {
-  amll_ttml: { id: 'amll_ttml', name: 'AMLL TTML', kind: 'syllable', kindLabel: '音节', provider: 'amll' },
   better_syllable: { id: 'better_syllable', name: 'Better Lyrics', kind: 'syllable', kindLabel: '音节', provider: 'better' },
   lyricsplus_syllable: { id: 'lyricsplus_syllable', name: 'LyricsPlus', kind: 'syllable', kindLabel: '音节', provider: 'lyricsplus' },
   unison_syllable: { id: 'unison_syllable', name: 'Unison', kind: 'syllable', kindLabel: '音节', provider: 'unison' },
   binilyrics_syllable: { id: 'binilyrics_syllable', name: 'BiniLyrics', kind: 'syllable', kindLabel: '音节', provider: 'binilyrics' },
-  kugou_krc: { id: 'kugou_krc', name: '酷狗 KRC', kind: 'word', kindLabel: '逐字', provider: 'kugou' },
   unison_word: { id: 'unison_word', name: 'Unison', kind: 'word', kindLabel: '逐字', provider: 'unison' },
   better_portato_word: { id: 'better_portato_word', name: 'Better Lyrics Portato', kind: 'word', kindLabel: '逐字', provider: 'better_portato' },
   musixmatch_word: { id: 'musixmatch_word', name: 'Musixmatch', kind: 'word', kindLabel: '逐字', provider: 'musixmatch' },
@@ -42,12 +40,10 @@ export const lyricSources: Record<string, LyricSourceDef> = {
 
 export const defaultSourceOrder: string[] = [
   'legacy',
-  'amll_ttml',
   'better_syllable',
   'lyricsplus_syllable',
   'unison_syllable',
   'binilyrics_syllable',
-  'kugou_krc',
   'unison_word',
   'better_portato_word',
   'musixmatch_word',
@@ -139,8 +135,6 @@ export function enabledOnlineProviders(settings: LyricSettings): string[] {
 
 export function lyricProvider(row: LyricVersion): string {
   if (row.id.startsWith('legacy:')) return 'legacy';
-  if (row.id === 'amll:ttml' || row.id.startsWith('amll:')) return 'amll_ttml';
-  if (row.id === 'kugou:krc') return 'kugou_krc';
   if (row.id === 'better:syllable') return 'better_syllable';
   if (row.id === 'lyricsplus:syllable') return 'lyricsplus_syllable';
   if (row.id === 'unison:syllable') return 'unison_syllable';

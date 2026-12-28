@@ -300,10 +300,10 @@
         </div>
       </div>
 
-      <!-- Manual Lyrics Search (LRCLIB / Unison / AMLL TTML / Kugou KRC) -->
+      <!-- Manual Lyrics Search (LRCLIB / Unison) -->
       <section class="lm-sec">
         <div class="lm-sec-head">
-          <h3>{t('手动搜索原歌词（LRCLIB · Unison · AMLL TTML · 酷狗 KRC）')}</h3>
+          <h3>{t('手动搜索原歌词（LRCLIB · Unison）')}</h3>
           <button class="lm-link-btn" disabled={betterBusy} onclick={openBetterAuth}>
             <ShieldCheck size={13} />
             <span>{betterBusy ? t('等待浏览器验证…') : betterAuth.authorized ? t('Better Lyrics 已验证 ✓') : t('在浏览器验证 Better Lyrics')}</span>
@@ -437,7 +437,7 @@
               </button>
             </div>
           </div>
-          <p class="lm-hint">{t('实时探测 AMLL TTML、酷狗 KRC、Unison Variants (#ID)、Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics)、LRCLIB 与 YouTube 原生原词，按曲目永久锁定所选来源。')}</p>
+          <p class="lm-hint">{t('实时探测 Unison Variants (#ID)、Better Lyrics (Portato / Legato / Musixmatch / BiniLyrics)、LRCLIB 与 YouTube 原生原词，按曲目永久锁定所选来源。')}</p>
 
           {#if sourcesError}<p class="lm-note">{t(sourcesError)}</p>{/if}
 

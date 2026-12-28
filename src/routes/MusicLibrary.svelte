@@ -19,9 +19,9 @@
   type Tab = 'playlists' | 'favorites' | 'history' | 'recap' | 'offline' | 'local' | 'stats';
   type Listening = {song:Item; last:number; count:number; year:number; annual:number};
   type LocalPlaylist = {id:string; name:string; tracks:Item[]};
-  let {history,favorites,downloads,busy,downloading,smart,smartMaxTracks = 100,smartRunning = false,onRunSmartNow,onsmart,onplay,onaccount,currentSong,jump,onqueue,ondownload,onfavorite,onlocal,onopenartist,onback,isOffline = false,isWeakNetwork = false,downloadedIds,batchProgress = null,onCancelDownload,tab = $bindable('playlists'),localId = $bindable(''),selection = $bindable<Item | null>(null),translate: t = (s: string) => s}:{
+  let {history,favorites,downloads,busy,downloading,smart,onsmart,onplay,onaccount,currentSong,jump,onqueue,ondownload,onfavorite,onlocal,onopenartist,onback,isOffline = false,isWeakNetwork = false,downloadedIds,batchProgress = null,onCancelDownload,tab = $bindable('playlists'),localId = $bindable(''),selection = $bindable<Item | null>(null),translate: t = (s: string) => s}:{
     history:Listening[]; favorites:Item[]; downloads:Item[]; busy:boolean; downloading:boolean;
-    smart:boolean; smartMaxTracks?:number; smartRunning?:boolean; onRunSmartNow?:()=>void; onsmart:(value:boolean)=>void; onplay:(song:Item)=>void; onaccount:()=>void;
+    smart:boolean; onsmart:(value:boolean)=>void; onplay:(song:Item)=>void; onaccount:()=>void;
     currentSong?:Item|null; jump:boolean; tab?:Tab; localId?:string; selection?:Item|null; onfavorite:(song:Item)=>void;
     onqueue:(songs:Item[], mode:'play'|'next'|'append', index?:number, shuffle?:boolean)=>void;
     ondownload:(songs:Item[])=>void;
@@ -420,15 +420,8 @@
       <h2>{t('账号歌单')}</h2>
     {/if}
     {#if tab==='offline'}
-      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-        <label class="smart-check"><input type="checkbox" checked={smart} onchange={e=>onsmart(e.currentTarget.checked)}/> {t('智能下载')}</label>
-        {#if smart && onRunSmartNow}
-          <button class="lib-pill-btn" disabled={smartRunning || isOffline} onclick={onRunSmartNow}>
-            {t(smartRunning ? '正在智能下载…' : '立即执行智能下载')}
-          </button>
-        {/if}
-      </div>
-      <p>{t(`网络良好时自动缓存常听与收藏歌曲，上限 ${smartMaxTracks} 首（2 GiB），弱网与离线时自动暂停。`)}</p>
+      <label class="smart-check"><input type="checkbox" checked={smart} onchange={e=>onsmart(e.currentTarget.checked)}/> {t('智能下载')}</label>
+      <p>{t('应用打开时自动保存播放过两次的歌曲，最多 25 首。')}</p>
     {/if}
     {#if remote.length}
       <div class="lib-grid">
@@ -483,16 +476,7 @@
           {@render list(rows, tab==='offline')}
         {/if}
       {/if}
-    {:else if !pending&&!remote.length}
-      {#if tab === 'playlists'}
-        <div class="lib-signed-out">
-          <p>{t('登录后即可同步你的个人歌单、赞过的音乐与专属推荐。')}</p>
-          <button class="lib-pill-btn primary" onclick={onaccount}>{t('登录 YouTube Music')}</button>
-        </div>
-      {:else}
-        <p>{t(tab==='offline'?'暂无已下载歌曲。':tab==='favorites'?'暂无收藏。可在正在播放页或搜索结果中收藏歌曲。':'暂无本机记录。')}</p>
-      {/if}
-    {/if}
+    {:else if !pending&&!remote.length}<p>{t(tab==='offline'?'暂无已下载歌曲。':tab==='playlists'?'登录或同步后可在这里查看歌单。':tab==='favorites'?'暂无收藏。可在正在播放页或搜索结果中收藏歌曲。':'暂无本机记录。')}</p>{/if}
   {/if}
   {#if pending}<p role="status">{t('正在读取…')}</p>{:else if message}<p role="status">{t(message)}</p>{/if}
 </div>
@@ -582,6 +566,4 @@
   }
   .offline-unavailable{opacity:.45;transition:opacity .15s ease}
   .offline-unavailable:hover{opacity:.7}
-  .lib-signed-out{display:flex;flex-direction:column;align-items:flex-start;gap:10px;padding:16px 18px;border-radius:14px;border:1px solid var(--border);background:var(--card);margin-top:8px}
-  .lib-signed-out p{margin:0}
 </style>
