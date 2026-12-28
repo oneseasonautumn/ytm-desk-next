@@ -15,6 +15,11 @@ export function saveLocale(locale:Locale) {
 }
 
 const rows:Record<string,readonly [string,string,string,string,string]> = {
+  '输入频道名称、@账号或频道 ID。权重越高，匹配的影片越优先。歌词影片额外加 60 分。':['輸入頻道名稱、@帳號或頻道 ID。權重越高，符合的影片越優先。歌詞影片額外加 60 分。','Enter a channel name, @handle or channel ID. Higher weights (0–100) move matches up. Lyric videos get 60 extra points.','チャンネル名、@ハンドル、ID を入力。重み（0～100）が高い順に優先。歌詞動画は60点加算。','채널 이름, @핸들 또는 ID를 입력하세요. 가중치(0~100)가 높을수록 우선합니다. 가사 영상은 60점 추가됩니다.','Masukkan nama saluran, @handle atau ID. Pemberat lebih tinggi (0–100) diutamakan. Video lirik mendapat 60 mata tambahan.'],
+  'YouTube 备用频道权重':['YouTube 備用頻道權重','YouTube fallback channel weights','YouTube 代替チャンネルの重み','YouTube 대체 채널 가중치','Pemberat saluran alternatif YouTube'],
+  '已保存':['已儲存','Saved','保存済み','저장됨','Disimpan'],
+  '权重':['權重','Weight','重み','가중치','Pemberat'],
+  '频道':['頻道','Channel','チャンネル','채널','Saluran'],
   'GPUI 悬浮歌词（预览）':['GPUI 懸浮歌詞（預覽）','GPUI desktop lyrics (preview)','GPUI デスクトップ歌詞（プレビュー）','GPUI 데스크톱 가사 (미리 보기)','Lirik desktop GPUI (pratonton)'],
   '锁定后使用 GPUI 显示歌词，调整时使用原有面板。':['鎖定後以 GPUI 顯示歌詞，調整時使用原有面板。','GPUI displays locked lyrics. Adjust them in the existing panel.','ロック中は GPUI で表示し、調整には従来のパネルを使います。','잠그면 GPUI로 표시하며 기존 패널에서 조정합니다.','GPUI memaparkan lirik terkunci. Laraskan dalam panel biasa.'],
   'GPUI 未能启动，已切回 WebView2。关闭再开启可重试。':['GPUI 無法啟動，已切回 WebView2。關閉再開啟可重試。','GPUI unavailable. Using WebView2. Toggle to retry.','GPUI を起動できないため WebView2 を使用中。切り替えて再試行できます。','GPUI를 시작할 수 없어 WebView2를 사용합니다. 다시 켜서 재시도하세요.','GPUI gagal dimulakan. WebView2 digunakan. Aktifkan semula untuk mencuba lagi.'],

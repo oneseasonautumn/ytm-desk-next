@@ -351,6 +351,7 @@ pub fn run() {
                 listen_together::lt_reject_suggestion,
                 listen_together::lt_request_sync,
                 listen_together::lt_set_options,
+                catalog::youtube_channel_weights,
                 catalog::play_online_song,
                 catalog::queue_collection,
                 catalog::prepare_radio_song,

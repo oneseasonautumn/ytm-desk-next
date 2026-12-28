@@ -673,6 +673,126 @@ pub(crate) fn download_for_playback(
 // Bindings are stored per application installation and keyed by the original song ID.
 use crate::youtube_match;
 
+#[derive(Default)]
+struct ChannelWeights(Vec<(String, i32)>);
+
+impl ChannelWeights {
+    fn parse(text: &str) -> Result<Self, String> {
+        if text.len() > 16384 || text.lines().count() > 100 {
+            return Err("Use up to 100 channels".into());
+        }
+        let mut list = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let error = || {
+                format!(
+                    "Line {} needs a channel name, @handle or ID and a weight from 0 to 100",
+                    i + 1
+                )
+            };
+            let (key, weight) = match line.rsplit_once('=') {
+                Some((key, value)) => (
+                    key.trim(),
+                    value.trim().parse::<i32>().map_err(|_| error())?,
+                ),
+                None => (line, 40),
+            };
+            if key.is_empty() || key == "@" || !(0..=100).contains(&weight) {
+                return Err(error());
+            }
+            list.push((key.to_owned(), weight));
+        }
+        Ok(Self(list))
+    }
+
+    fn bonus(&self, entry: &Value) -> i32 {
+        let field = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or("").trim();
+        self.0
+            .iter()
+            .filter_map(|(key, bonus)| {
+                let matches = if key.starts_with("UC") && key.len() == 24 {
+                    key == field("channel_id") || key == field("uploader_id")
+                } else if key.starts_with('@') {
+                    ["uploader_id", "channel_url", "uploader_url"]
+                        .iter()
+                        .any(|k| {
+                            let last = field(k)
+                                .trim_end_matches('/')
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or("");
+                            last.to_lowercase() == key.to_lowercase()
+                        })
+                } else {
+                    ["channel", "uploader"]
+                        .iter()
+                        .any(|k| field(k).to_lowercase() == key.to_lowercase())
+                };
+                matches.then_some(*bonus)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+fn channel_file(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("youtube-channel-weights.txt"))
+}
+fn read_channels(app: &AppHandle) -> Result<String, String> {
+    match std::fs::read_to_string(channel_file(app)?) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn youtube_channel_weights(
+    app: AppHandle,
+    value: Option<String>,
+) -> Result<String, String> {
+    let Some(value) = value else {
+        return read_channels(&app);
+    };
+    ChannelWeights::parse(&value)?;
+    let path = channel_file(&app)?;
+    let dir = path.parent().ok_or("Missing app data directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    std::fs::write(temp.path(), &value).map_err(|e| e.to_string())?;
+    temp.persist(path).map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    #[test]
+    fn exact_channel_matches() {
+        let rules =
+            ChannelWeights::parse("Lyrics Hub\n@Words=75\nUC1234567890123456789012=95").unwrap();
+        assert_eq!(
+            rules.bonus(&serde_json::json!({"channel":"lyrics hub"})),
+            40
+        );
+        assert_eq!(
+            rules.bonus(&serde_json::json!({"channel":"lyrics hub covers"})),
+            0
+        );
+        assert_eq!(rules.bonus(&serde_json::json!({"channel":"Lyrics Hub","uploader_url":"https://www.youtube.com/@words/"})),75);
+        assert_eq!(
+            rules.bonus(&serde_json::json!({"channel_id":"UC1234567890123456789012"})),
+            95
+        );
+        assert!(ChannelWeights::parse("test=110").is_err());
+        assert!(ChannelWeights::parse("test=eleven").is_err());
+    }
+}
+
 fn alternative_score(plan: &youtube_match::Search, entry: &Value, inspected: bool) -> Option<i32> {
     let field = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or("");
     if !youtube_match::eligible(field("availability"), field("live_status"), inspected)
@@ -704,10 +824,13 @@ fn inspect_alternative(
         "--ignore-config",
         "--no-playlist",
         "--skip-download",
-        "--dump-single-json",
+        "--extractor-args",
+        "youtube:skip=hls,dash",
+        "--print",
+        "%(.{id,title,channel,channel_id,uploader,uploader_id,availability,live_status,is_live,age_limit,description})j",
         "--no-warnings",
         "--socket-timeout",
-        "6",
+        "12",
         "--retries",
         "0",
     ]);
@@ -720,7 +843,7 @@ fn inspect_alternative(
     }
     cmd.arg("--")
         .arg(format!("https://www.youtube.com/watch?v={id}"));
-    let Some(out) = run_ytdlp_limited(cmd, Duration::from_secs(12), 8_000_000) else {
+    let Some(out) = run_ytdlp_limited(cmd, Duration::from_secs(30), 8_000_000) else {
         return Err("verification timeout");
     };
     if !out.status.success() || out.stdout.len() > 8_000_000 {
@@ -749,6 +872,8 @@ fn youtube_alternative_ids(
     let tools = audio_tools(app)?;
     let (ytdlp_bin, qjs_bin) = resolve_ytdlp_command(&tools)
         .ok_or_else(|| "yt-dlp is unavailable; cannot search for an alternative".to_owned())?;
+    let weights =
+        ChannelWeights::parse(&read_channels(app).unwrap_or_default()).unwrap_or_default();
     let mut ranked: Vec<(i32, String)> = Vec::new();
     let mut seen = HashSet::new();
 
@@ -806,8 +931,12 @@ fn youtube_alternative_ids(
             let Some(score) = alternative_score(plan, &entry, false) else {
                 continue;
             };
+            // Apply preferences only after the recording passes all search filters.
+            let score = score + weights.bonus(&entry);
             if seen.insert(id.to_owned()) {
                 ranked.push((score, id.to_owned()));
+            } else if let Some(row) = ranked.iter_mut().find(|row| row.1 == id) {
+                row.0 = row.0.max(score);
             }
         }
     }
@@ -822,7 +951,18 @@ fn youtube_alternative_ids(
 fn youtube_binding_file(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join("youtube-fallback-bindings-v2.json"))
+    // A changed list should trigger a new selection without deleting old cache files.
+    let preferences = read_channels(app).unwrap_or_default();
+    if preferences.trim().is_empty() {
+        return Ok(dir.join("youtube-fallback-bindings-v2.json"));
+    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    preferences.hash(&mut hash);
+    Ok(dir.join(format!(
+        "youtube-fallback-bindings-{:016x}.json",
+        hash.finish()
+    )))
 }
 
 fn load_youtube_binding(app: &AppHandle, song_id: &str) -> Option<String> {

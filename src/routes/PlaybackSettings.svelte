@@ -242,6 +242,35 @@
     changeBlockedArtists([...blockedArtists, name]);
     artist = '';
   }
+  let priorities = $state<{name: string; weight: number | undefined}[]>([]);
+  let channelReady = $state(false);
+  let savingChannels = $state(false);
+  let channelError = $state('');
+  let savedChannels = $state('');
+  const channelText = $derived(priorities.filter(row => row.name.trim()).map(row => row.name.trim() + '=' + row.weight).join('\n'));
+
+  onMount(() => {
+    if (!isTauri()) return;
+    void invoke<string>('youtube_channel_weights', {value: null}).then(text => {
+      priorities = text.split(/\r?\n/).filter(line => line.trim()).map(line => {
+        const pos = line.lastIndexOf('=');
+        return pos < 0 ? {name: line.trim(), weight: 40} :
+          {name: line.slice(0,pos).trim(), weight: Number(line.slice(pos+1))};
+      });
+      savedChannels = channelText;
+      channelReady = true;
+    }).catch(err => channelError = String(err));
+  });
+  async function saveChannels(event: SubmitEvent) {
+    event.preventDefault();
+    savingChannels = true;
+    channelError = '';
+    try {
+      savedChannels = await invoke<string>('youtube_channel_weights', {value: channelText});
+      priorities = priorities.filter(row => row.name.trim());
+    } catch (err) { channelError = String(err); }
+    finally { savingChannels = false; }
+  }
 </script>
 
 <div class="playback-settings-container">
@@ -432,6 +461,27 @@
     </label>
   </div>
 
+  {#if isTauri()}
+    <form class="settings-group blocked-card" onsubmit={saveChannels}>
+      <h3 class="settings-group-title">{t('YouTube 备用频道权重')}</h3>
+      <p class="blocked-desc">{t('输入频道名称、@账号或频道 ID。权重越高，匹配的影片越优先。歌词影片额外加 60 分。')}</p>
+      {#each priorities as row, i}
+        <div class="artist-form channel-row">
+          <input aria-label={t('频道')} placeholder="Channel / @handle / UC…" maxlength="120" disabled={savingChannels} bind:value={row.name} />
+          <label>{t('权重')} <input type="number" min="0" max="100" step="1" required disabled={savingChannels} bind:value={row.weight} /></label>
+          <button type="button" aria-label={t('删除') + ' ' + row.name} disabled={savingChannels} onclick={() => priorities.splice(i,1)}><X size={14}/></button>
+        </div>
+      {/each}
+      <div class="artist-form">
+        <button type="button" disabled={!channelReady || savingChannels || priorities.length >= 100}
+          onclick={() => priorities.push({name:'',weight:40})}>+ {t('频道')}</button>
+        <button type="submit" disabled={!channelReady || savingChannels || savedChannels === channelText}>{t('保存')}</button>
+        {#if channelReady && !savingChannels && savedChannels === channelText && savedChannels}<small role="status">✓ {t('已保存')}</small>{/if}
+      </div>
+      {#if channelError}<small role="alert">{channelError}</small>{/if}
+    </form>
+  {/if}
+
   <div class="settings-group">
     <h3 class="settings-group-title">{t('屏蔽艺人')}</h3>
     <div class="blocked-card">
@@ -608,6 +658,10 @@
 </div>
 
 <style>
+  .channel-row input[type="number"] { width: 80px; }
+  .channel-row label { white-space: nowrap; }
+  .channel-row > input { width: 0; }
+  .channel-row button { display: grid; place-items: center; }
   .playback-settings-container { display:grid; gap:20px; }
   .settings-group { display:grid; gap:7px; }
   .settings-group-title { color:var(--muted); margin:0 0 2px; font-size:13px; }
