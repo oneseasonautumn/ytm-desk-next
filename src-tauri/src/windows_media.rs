@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command as ProcessCommand, Stdio},
     sync::{
@@ -32,8 +33,8 @@ pub(crate) struct MediaBridge {
 
 impl MediaBridge {
     pub(crate) fn open(tools: &Path) -> Option<Self> {
-        let mut cmd = ProcessCommand::new(tools.join("YtmMedia.exe"));
-        let mut child = crate::hide_console_window(&mut cmd)
+        let mut child = ProcessCommand::new(tools.join("YtmMedia.exe"))
+            .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

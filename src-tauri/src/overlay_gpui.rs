@@ -2,6 +2,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -68,9 +69,9 @@ fn geometry(app: &AppHandle, cfg: &OverlayConfig) -> [i32; 4] {
 
 impl Session {
     fn start(app: &AppHandle, file: &PathBuf, rect: [i32; 4]) -> Result<Self, String> {
-        let mut gpui_cmd = Command::new(file);
-        let mut child = crate::hide_console_window(&mut gpui_cmd)
+        let mut child = Command::new(file)
             .arg("--stdin")
+            .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

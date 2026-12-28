@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
     process::{Child, ChildStdin, Stdio},
     sync::{
         Arc, Mutex,
@@ -70,8 +71,8 @@ fn ensure_bridge(app: &AppHandle, phone: &State<'_, Phone>) -> Result<(Input, Sh
     let node_bin = crate::runtime_deps::ensure_node_exe(app)
         .map_err(|e| format!("设备连接运行库自动安装失败：{e}"))?;
 
-    let mut bridge_cmd = std::process::Command::new(&node_bin);
-    let mut child = crate::hide_console_window(&mut bridge_cmd)
+    let mut child = std::process::Command::new(&node_bin)
+        .creation_flags(0x08000000)
         .env("YTM_CONNECT_STORE", &store_path)
         .arg(script)
         .stdin(Stdio::piped())

@@ -4,6 +4,7 @@ mod audio_source;
 mod stream_mode;
 mod browser_sync;
 mod catalog;
+mod youtube_match;
 mod cipher;
 mod desktop_settings;
 mod discord;

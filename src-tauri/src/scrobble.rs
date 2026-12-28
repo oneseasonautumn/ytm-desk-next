@@ -1,4 +1,5 @@
 use crate::catalog::Song;
+use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -21,11 +22,12 @@ impl Provider {
     fn index(self) -> usize {
         self as usize
     }
-    fn secret_key(self) -> &'static str {
-        match self {
+    fn keyring(self) -> Result<Entry, String> {
+        let key = match self {
             Self::Listenbrainz => "listenbrainz",
             Self::Lastfm => "lastfm",
-        }
+        };
+        Entry::new("YTM Desk Next", key).map_err(|_| "无法打开 Windows 凭据管理器".into())
     }
 }
 
@@ -90,11 +92,11 @@ impl Scrobbler {
         let service = Self::default();
         if let Ok(mut state) = service.0.lock() {
             for provider in [Provider::Listenbrainz, Provider::Lastfm] {
-                state.accounts[provider.index()] =
-                    crate::secret_store::get("YTM Desk Next", provider.secret_key())
-                        .ok()
-                        .flatten()
-                        .and_then(|password| serde_json::from_str(&password).ok());
+                state.accounts[provider.index()] = provider
+                    .keyring()
+                    .ok()
+                    .and_then(|entry| entry.get_password().ok())
+                    .and_then(|password| serde_json::from_str(&password).ok());
             }
         }
         service
@@ -236,14 +238,17 @@ impl State {
     }
 
     fn save(&mut self, provider: Provider, account: Option<Account>) -> Result<Status, String> {
-        let key = provider.secret_key();
+        let entry = provider.keyring()?;
         if let Some(value) = &account {
             let password = serde_json::to_string(value).map_err(|_| "无法保存收听服务凭据")?;
-            crate::secret_store::set("YTM Desk Next", key, &password)
+            entry
+                .set_password(&password)
                 .map_err(|_| "无法保存收听服务凭据")?;
         } else {
-            crate::secret_store::delete("YTM Desk Next", key)
-                .map_err(|_| "无法移除收听服务凭据")?;
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => (),
+                Err(_) => return Err("无法移除收听服务凭据".into()),
+            }
         }
         let index = provider.index();
         self.accounts[index] = account;

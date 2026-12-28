@@ -1,5 +1,6 @@
 use std::{
     io::{BufRead, BufReader, Write},
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
@@ -282,7 +283,8 @@ impl Session {
         if prepare {
             command.arg("--prepare");
         }
-        let mut child = crate::hide_console_window(&mut command)
+        let mut child = command
+            .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

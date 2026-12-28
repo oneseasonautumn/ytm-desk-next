@@ -2044,7 +2044,7 @@ fn load_amll_index(app: &AppHandle) -> Vec<AmllIndexEntry> {
         for url in AMLL_INDEX_URLS {
             if let Ok(mut resp) = agent
                 .get(url)
-                .header("User-Agent", "YTM Desk Next/1.1.6")
+                .header("User-Agent", "YTM Desk Next/1.1.8")
                 .call()
             {
                 if resp.status().as_u16() == 200 {
@@ -2089,7 +2089,7 @@ pub(crate) fn amll_fetch_by_file(raw_file: &str) -> Result<Version, String> {
         let url = format!("{base}{trimmed}");
         if let Ok(mut resp) = agent
             .get(&url)
-            .header("User-Agent", "YTM Desk Next/1.1.6")
+            .header("User-Agent", "YTM Desk Next/1.1.8")
             .call()
         {
             if resp.status().as_u16() == 200 {

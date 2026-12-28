@@ -28,7 +28,6 @@
   },
   "bundle": {
     "active": true,
-    "category": "Music",
     "resources": [
       "tools/**/*",
       "browser-sync/*",
@@ -40,17 +39,6 @@
     "windows": {
       "nsis": {
         "installerHooks": "nsis/hooks.nsh"
-      }
-    },
-    "macOS": {
-      "minimumSystemVersion": "11.0"
-    },
-    "linux": {
-      "deb": {
-        "section": "sound"
-      },
-      "appimage": {
-        "bundleMediaFramework": false
       }
     },
     "icon": [

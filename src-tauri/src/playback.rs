@@ -923,17 +923,21 @@ impl Player {
             Some(path.to_path_buf())
         } else if let Some((app, song)) = self.app.as_ref().zip(self.online.get(path)) {
             crate::catalog::cached_disk_audio(app, &song.id)
+                .or_else(|| crate::catalog::cached_alternative(app, song))
         } else {
             None
         };
         if let Some(disk_path) = effective_disk {
             return self.open_disk_path(&disk_path, position, mpv.as_deref(), helper.as_deref());
         }
-        if let Some((app, song)) = self.app.as_ref().zip(self.online.get(path)) {
-            if crate::desktop_settings::is_offline_mode(app) {
+        let app = self.app.clone();
+        let song = self.online.get(path).cloned();
+
+        if let (Some(app), Some(song)) = (app, song) {
+            if crate::desktop_settings::is_offline_mode(&app) {
                 return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
             }
-            let stream = crate::catalog::resolved_audio(app, &song.id);
+            let stream = crate::catalog::resolved_audio(&app, &song.id);
             if allow_stream && (mpv.is_some() || helper.is_some()) {
                 if let Some(resolved) = &stream {
                     if mpv.is_some()
@@ -947,7 +951,7 @@ impl Player {
                                 let persist = (position == 0.0)
                                     .then(|| {
                                         crate::catalog::stream_cache_targets(
-                                            app,
+                                            &app,
                                             &song.id,
                                             resolved.is_opus,
                                         )
@@ -968,15 +972,15 @@ impl Player {
                         };
                         if reload_ok {
                             if !resolved.is_hls {
-                                crate::catalog::remember_audio(app, &song.id, &resolved.url);
+                                crate::catalog::remember_audio(&app, &song.id, &resolved.url);
                             }
                             return Ok(());
                         }
                         self.native = None;
-                        crate::catalog::clear_resolved_audio(app, &song.id);
+                        crate::catalog::clear_resolved_audio(&app, &song.id);
                     }
                     if let Ok(session) = crate::catalog::open_online_session(
-                        app,
+                        &app,
                         mpv.as_deref(),
                         helper.as_deref(),
                         &song.id,
@@ -985,19 +989,37 @@ impl Player {
                         false,
                     ) {
                         if !resolved.is_hls {
-                            crate::catalog::remember_audio(app, &song.id, &resolved.url);
+                            crate::catalog::remember_audio(&app, &song.id, &resolved.url);
                         }
                         return self.activate_native(session);
                     }
-                    crate::catalog::clear_resolved_audio(app, &song.id);
+                    crate::catalog::clear_resolved_audio(&app, &song.id);
                 }
             }
             let dl_url = stream
                 .as_ref()
                 .filter(|s| !s.is_hls && !s.is_opus)
                 .map(|s| s.url.as_str());
-            let dl_path = crate::catalog::download_for_playback(app, &song.id, dl_url)?;
-            return self.open_disk_path(&dl_path, position, mpv.as_deref(), helper.as_deref());
+            let dl_path = crate::catalog::download_with_youtube_fallback(&app, &song, dl_url)?;
+            return match self.open_disk_path(&dl_path, position, mpv.as_deref(), helper.as_deref()) {
+                Ok(()) => Ok(()),
+                Err(original_open_error) => {
+                    // A cached/downloaded file can exist but still be unreadable by
+                    // the active audio backend. In that case, explicitly try the
+                    // public YouTube alternative instead of treating the cache hit
+                    // as a successful primary download.
+                    let alternative_path = crate::catalog::download_youtube_alternative(&app, &song)
+                        .map_err(|fallback_error| {
+                            format!("{original_open_error} · YouTube fallback failed: {fallback_error}")
+                        })?;
+                    self.open_disk_path(
+                        &alternative_path,
+                        position,
+                        mpv.as_deref(),
+                        helper.as_deref(),
+                    )
+                }
+            }
         }
         Err("音频来源不可用".into())
     }

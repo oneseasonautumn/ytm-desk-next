@@ -1,6 +1,8 @@
+use rustfft::{num_complex::Complex, FftPlanner};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const BANDS: usize = 48;
 const FFT_SIZE: usize = 1024;
@@ -46,9 +48,6 @@ pub fn spectrum_stop() {
 #[cfg(target_os = "windows")]
 mod wasapi_win {
     use super::*;
-    use rustfft::{FftPlanner, num_complex::Complex};
-    use std::ffi::c_void;
-    use std::time::Duration;
 
     #[repr(C)]
     #[derive(Clone, Copy)]

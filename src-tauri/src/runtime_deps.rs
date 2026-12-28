@@ -1,11 +1,13 @@
 use serde::Serialize;
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 const FALLBACK_NODE_VERSION: &str = "v22.14.0";
 
 fn node_install_lock() -> &'static Mutex<()> {
@@ -28,7 +30,6 @@ pub struct RuntimeStatus {
     pub yt_dlp_available: bool,
 }
 
-#[cfg(target_os = "windows")]
 pub fn has_vc_redist_x64() -> bool {
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -53,11 +54,6 @@ pub fn has_vc_redist_x64() -> bool {
         }
     }
     false
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn has_vc_redist_x64() -> bool {
-    true
 }
 
 fn portable_node_path(app: &AppHandle) -> PathBuf {
@@ -101,8 +97,8 @@ pub fn resolve_node_exe(app: &AppHandle) -> Option<PathBuf> {
         }
     }
 
-    let mut where_cmd = Command::new("where.exe");
-    if let Ok(out) = crate::hide_console_window(&mut where_cmd)
+    if let Ok(out) = Command::new("where.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .arg("node.exe")
         .output()
     {
@@ -217,8 +213,8 @@ pub fn ensure_node_exe(app: &AppHandle) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
 
     // Try built-in Windows tar.exe first (fast, extracts only node.exe), fallback to PowerShell Expand-Archive
-    let mut tar_cmd = Command::new("tar.exe");
-    let tar_ok = crate::hide_console_window(&mut tar_cmd)
+    let tar_ok = Command::new("tar.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-xf",
             &zip_path.to_string_lossy(),
@@ -232,14 +228,14 @@ pub fn ensure_node_exe(app: &AppHandle) -> Result<PathBuf, String> {
 
     let extracted = extract_dir.join(format!("node-{version}-win-x64")).join("node.exe");
     if !tar_ok || !extracted.is_file() {
-        let ps_cmd_str = format!(
+        let ps_cmd = format!(
             "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
             zip_path.to_string_lossy().replace('\'', "''"),
             extract_dir.to_string_lossy().replace('\'', "''"),
         );
-        let mut ps_cmd = Command::new("powershell.exe");
-        let ps_ok = crate::hide_console_window(&mut ps_cmd)
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd_str])
+        let ps_ok = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -329,14 +325,11 @@ pub fn warm_async(app: AppHandle) {
                 "ytDlpAvailable": initial.yt_dlp_available,
             }),
         );
-        #[cfg(target_os = "windows")]
-        {
-            if !initial.vc_redist_x64 {
-                ensure_vc_redist_if_missing(&app);
-            }
-            if !initial.node_available {
-                let _ = ensure_node_exe(&app);
-            }
+        if !initial.vc_redist_x64 {
+            ensure_vc_redist_if_missing(&app);
+        }
+        if !initial.node_available {
+            let _ = ensure_node_exe(&app);
         }
     });
 }
@@ -348,7 +341,6 @@ pub async fn check_runtime_dependencies(
 ) -> Result<RuntimeStatus, String> {
     let install = auto_install.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
         if install {
             if !has_vc_redist_x64() {
                 ensure_vc_redist_if_missing(&app);
@@ -357,8 +349,6 @@ pub async fn check_runtime_dependencies(
                 let _ = ensure_node_exe(&app);
             }
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = install;
         Ok(inspect(&app))
     })
     .await
