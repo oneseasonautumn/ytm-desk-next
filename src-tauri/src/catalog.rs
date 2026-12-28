@@ -363,37 +363,48 @@ pub(crate) fn open_online_session(
 pub(crate) fn prepare_next_audio(
     app: &AppHandle,
     path: &std::path::Path,
-    song_id: Option<&str>,
+    song: Option<&Song>,
 ) -> Option<crate::native_audio::Session> {
     let executable = preferred_mpv(app)?;
-    if let Some(id) = song_id
-        && let Some(disk) = cached_disk_audio(app, id)
-    {
-        return crate::native_audio::Session::prepare_mpv(
-            &executable,
-            &disk.to_string_lossy(),
-            false,
-        )
-        .ok();
+    let prepare_file = |disk: &std::path::Path| {
+        crate::native_audio::Session::prepare_mpv(&executable, &disk.to_string_lossy(), false).ok()
+    };
+    if let Some(disk) = song.and_then(|s| cached_disk_audio(app, &s.id)) {
+        return prepare_file(&disk);
     }
     if path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return crate::native_audio::Session::prepare_mpv(
-            &executable,
-            &path.to_string_lossy(),
-            false,
-        )
-        .ok();
+        return prepare_file(path);
+    }
+    let song = song?;
+    if let Some(disk) = cached_alternative(app, song)
+        && let Some(session) = prepare_file(&disk)
+    {
+        return Some(session);
     }
     if crate::desktop_settings::is_offline_mode(app) || crate::stream_mode::is_poor_network() {
         return None;
     }
-    let song_id = song_id?;
-    let stream = resolved_audio(app, song_id)?;
-    let session = open_online_session(app, Some(&executable), None, song_id, &stream, 0.0, true).ok()?;
-    if !stream.is_hls {
-        remember_audio(app, song_id, &stream.url);
+
+    let stream = resolved_audio(app, &song.id);
+    if let Some(resolved) = &stream {
+        if let Ok(session) =
+            open_online_session(app, Some(&executable), None, &song.id, resolved, 0.0, true)
+        {
+            if !resolved.is_hls {
+                remember_audio(app, &song.id, &resolved.url);
+            }
+            return Some(session);
+        }
+        clear_resolved_audio(app, &song.id);
     }
-    Some(session)
+
+    // Prepare a paused file session for queue and radio transitions. Only the
+    // audio source changes. Lookahead stays keyed by the original queue path.
+    let direct = stream.as_ref()
+        .filter(|s| !s.is_hls && !s.is_opus)
+        .map(|s| s.url.as_str());
+    let disk = download_with_youtube_fallback(app, song, direct).ok()?;
+    prepare_file(&disk)
 }
 
 #[tauri::command]
@@ -1001,6 +1012,11 @@ pub(crate) fn download_youtube_alternative(
     let cache = app.state::<OnlineCache>();
     let tools = audio_tools(app)?;
 
+    // Autoplay can reach the same song while its background search is still
+    // running. Use a distinct key so preparing the actual video cannot deadlock.
+    let selection = cache.pending.lock().map_err(|_| "Fallback cache unavailable")?
+        .entry(format!("fallback:{}", song.id)).or_default().clone();
+    let _guard = selection.lock().map_err(|_| "Fallback selection unavailable")?;
     if let Some(path) = cached_alternative(app, song) {
         return Ok(path);
     }

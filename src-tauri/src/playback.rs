@@ -785,12 +785,11 @@ impl Player {
                 .flatten()
         });
         match prepared {
-            Some(session) if session.paused => {
+            Some(session) => {
                 if self.activate_native(session).is_err() {
                     self.open_track(&path, position, true, true)?;
                 }
             }
-            Some(session) => self.activate_native(session)?,
             None => self.open_track(&path, position, true, true)?,
         }
         self.resume_at = None;
@@ -886,18 +885,14 @@ impl Player {
         self.lookahead.pending = Some((path.clone(), ready));
         let app = app.clone();
         let path = path.clone();
-        let online_id = self
-            .online
-            .get(&path)
-            .map(|song| song.id.clone())
-            .or_else(|| {
-                self.radio_candidate
-                    .as_ref()
-                    .filter(|(target, _)| *target == path)
-                    .map(|(_, song)| song.id.clone())
-            });
+        let upcoming_song = self.online.get(&path).cloned().or_else(|| {
+            self.radio_candidate
+                .as_ref()
+                .filter(|(target, _)| *target == path)
+                .map(|(_, song)| song.clone())
+        });
         tauri::async_runtime::spawn_blocking(move || {
-            let session = crate::catalog::prepare_next_audio(&app, &path, online_id.as_deref());
+            let session = crate::catalog::prepare_next_audio(&app, &path, upcoming_song.as_ref());
             let _ = reply.send(session);
         });
     }
