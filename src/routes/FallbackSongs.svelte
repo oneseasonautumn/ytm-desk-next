@@ -7,6 +7,7 @@
   let { current, queue, playing, failures = [], mini = false }: {failures?:(string|null|undefined)[];mini?:boolean;current?:Song|null;queue?:(Song|null)[];playing:boolean} = $props();
   let dialog: HTMLDialogElement;
   let rows = $state<Rows>({});
+  let clicked = $state<Song | null>(null);
   let original = $state('');
   let replacement = $state('');
   let message = $state('');
@@ -51,7 +52,7 @@
   const active = $derived(current ? rows[current.id] : undefined);
   const choices = $derived.by(() => {
     const songs=new Map<string,Song>();
-    for(const song of [current,...(queue??[]),...Object.values(rows)]) {
+    for(const song of [clicked,current,...(queue??[]),...Object.values(rows)]) {
       if(song && /^[\w-]{11}$/.test(song.id) && !songs.has(song.id)) songs.set(song.id,song);
     }
     return songs;
@@ -82,7 +83,18 @@
     const id=playingId;
     if(id) untrack(()=>{void refresh()});
   });
+  export function editSong(song:Song) {
+    show(song.id);
+    clicked={id:song.id,title:song.title,detail:song.detail||'',cover:song.cover||''};
+    void tick().then(() => {
+      if (dialog.open && original===song.id) {
+        dialog.scrollTop=0;
+        replacementField.focus();
+      }
+    });
+  }
   export function show(id=current?.id??'') {
+    clicked=null;
     failedId=''; original=id; replacement=''; message='';
     if(!dialog.open) dialog.showModal();
     void refresh();
@@ -136,6 +148,9 @@
       </select>
     </label>
     <input disabled={busy} aria-label="Original song link or ID" placeholder="Original song link or ID" bind:value={original} required/>
+    {#if rows[original]?.video}
+      <small>Current fallback · {rows[original].videoTitle || rows[original].video} {rows[original].channel || ''}</small>
+    {/if}
     <label>Replacement recording
       <input bind:this={replacementField} disabled={busy} placeholder="Public YouTube link or video ID" bind:value={replacement} required/>
     </label>

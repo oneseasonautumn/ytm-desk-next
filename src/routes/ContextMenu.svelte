@@ -44,6 +44,7 @@
     ondownload,
     oncopyshare,
     onopenweb,
+    onfallback,
     onlyricsmanager,
     onopenartist,
     onblockartist,
@@ -69,6 +70,7 @@
     ondownload: (item: ContextMenuItem, collectionTracks?: ContextMenuItem[]) => void;
     oncopyshare: (item: ContextMenuItem, isCollection: boolean) => void;
     onopenweb: (item: ContextMenuItem, isCollection: boolean) => void;
+    onfallback?: (item: ContextMenuItem) => void;
     onlyricsmanager: (item: ContextMenuItem) => void;
     onopenartist?: (item: ContextMenuItem, artist: string) => void;
     onblockartist: (artist: string) => void;
@@ -282,6 +284,11 @@
           <button class="ctx-item" role="menuitem" disabled={isSaved} onclick={() => run(() => ondownload(item))}>
             <Download size={15} /><span>{t(isSaved ? '已下载离线' : '下载歌曲离线听')}</span>
           </button>
+          {#if onfallback}
+            <button class="ctx-item" role="menuitem" onclick={() => run(() => onfallback?.(item))}>
+              <RefreshCw size={15} /><span>{t('更换备用音源')}</span>
+            </button>
+          {/if}
           <button class="ctx-item" role="menuitem" onclick={() => run(() => onlyricsmanager(item))}>
             <Search size={15} /><span>{t('管理歌词 / 来源与网易云关联')}</span>
           </button>

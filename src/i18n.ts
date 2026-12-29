@@ -15,6 +15,7 @@ export function saveLocale(locale:Locale) {
 }
 
 const rows:Record<string,readonly [string,string,string,string,string]> = {
+  '更换备用音源':['更換備用音源','Change fallback','代替音源を変更','대체 음원 변경','Tukar sumber alternatif'],
   '打开自定义版本':['開啟自訂版本','Open custom builds','カスタム版を開く','사용자 빌드 열기','Buka binaan tersuai'],
   '请从自己的 GitHub Actions 下载保留备用播放功能的安装包。官方安装包会覆盖此功能。':['請從自己的 GitHub Actions 下載保留備用播放功能的安裝包。官方安裝包會覆蓋此功能。','Check your fork’s GitHub Actions for the matching Windows build. Installing the official release removes fallback playback.','GitHub Actions で対応する Windows 版を確認してください。公式版を入れると代替再生機能がなくなります。','포크의 GitHub Actions에서 해당 Windows 빌드를 확인하세요. 공식 버전을 설치하면 대체 재생 기능이 사라집니다.','Semak binaan Windows di GitHub Actions fork anda. Pemasang rasmi akan membuang fungsi main balik alternatif.'],
   '输入频道名称、@账号或频道 ID。权重越高，匹配的影片越优先。歌词影片额外加 300 分。':['輸入頻道名稱、@帳號或頻道 ID。權重越高，符合的影片越優先。歌詞影片額外加 300 分。','Enter a channel name, @handle or channel ID. Higher weights (0–100) move matches up. Lyric videos get 300 extra points.','チャンネル名、@ハンドル、ID を入力。重み（0～100）が高い順に優先。歌詞動画は300点加算。','채널 이름, @핸들 또는 ID를 입력하세요. 가중치(0~100)가 높을수록 우선합니다. 가사 영상은 300점 추가됩니다.','Masukkan nama saluran, @handle atau ID. Pemberat lebih tinggi (0–100) diutamakan. Video lirik mendapat 300 mata tambahan.'],

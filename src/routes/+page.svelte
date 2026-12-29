@@ -5774,6 +5774,7 @@
     ondownload={handleContextDownload}
     oncopyshare={handleContextCopyShare}
     onopenweb={handleContextOpenWeb}
+    onfallback={fallbackPanel ? item => fallbackPanel?.editSong(item) : undefined}
     onlyricsmanager={item => { contextLyricsSong = item as Song; lyricsManagerOpen = true; }}
     onopenartist={(item, artist) => openArtistPage(artist, false, /^[\w-]{11}$/.test(item.id) ? item.id : undefined)}
     onblockartist={handleContextBlockArtist}
