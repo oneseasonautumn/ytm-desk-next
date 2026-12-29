@@ -965,13 +965,13 @@ fn youtube_binding_file(app: &AppHandle) -> Result<PathBuf, String> {
     // A changed list should trigger a new selection without deleting old cache files.
     let preferences = read_channels(app).unwrap_or_default();
     if preferences.trim().is_empty() {
-        return Ok(dir.join("youtube-fallback-bindings-v2.json"));
+        return Ok(dir.join("youtube-fallback-bindings-v3.json"));
     }
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     preferences.hash(&mut hash);
     Ok(dir.join(format!(
-        "youtube-fallback-bindings-{:016x}.json",
+        "youtube-fallback-bindings-v3-{:016x}.json",
         hash.finish()
     )))
 }
@@ -1973,10 +1973,10 @@ mod tests {
             |_, _| unreachable!(),
         );
         let mut video = json!({"title": "A Star - Blue (Lyrics)", "channel": "Channel"});
-        assert_eq!(alternative_score(&plan, &video, false), Some(160));
+        assert_eq!(alternative_score(&plan, &video, false), Some(600));
         assert_eq!(alternative_score(&plan, &video, true), None);
         video["availability"] = json!("public");
-        assert_eq!(alternative_score(&plan, &video, true), Some(160));
+        assert_eq!(alternative_score(&plan, &video, true), Some(600));
         video["description"] = json!("My cover of the original");
         assert_eq!(alternative_score(&plan, &video, true), None);
     }

@@ -464,7 +464,7 @@
   {#if isTauri()}
     <form class="settings-group blocked-card" onsubmit={saveChannels}>
       <h3 class="settings-group-title">{t('YouTube 备用频道权重')}</h3>
-      <p class="blocked-desc">{t('输入频道名称、@账号或频道 ID。权重越高，匹配的影片越优先。歌词影片额外加 60 分。')}</p>
+      <p class="blocked-desc">{t('输入频道名称、@账号或频道 ID。权重越高，匹配的影片越优先。歌词影片额外加 300 分。')}</p>
       {#each priorities as row, i}
         <div class="artist-form channel-row">
           <input aria-label={t('频道')} placeholder="Channel / @handle / UC…" maxlength="120" disabled={savingChannels} bind:value={row.name} />

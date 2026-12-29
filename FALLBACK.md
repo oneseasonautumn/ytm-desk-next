@@ -2,9 +2,9 @@
 
 Based on oneseasonautumn/ytm-desk-next at 646fc5f. Enabled automatically when the original playback download fails with a Premium-only message or an ordinary playback error. The original queue ID, title, artist, artwork and lyric lookup stay in place. The public recording may differ in timing.
 
-The app uses its existing yt-dlp runtime and proxy settings. It searches for the song and artist with and without “lyrics”. Candidates must match the song and artist. Lyrics earn 60 extra points and a matching artist channel earns 30. Ties preserve search order. The app checks up to four candidates and requires explicit public availability on inspection. Unknown, unlisted, live and marked cover recordings are rejected. A misleading upload can still pass, and unusual credits or extra title text may prevent a match.
+The app uses its existing yt-dlp runtime and proxy settings. It searches for the song and artist with and without “lyrics”. Candidates must match the song and artist. Exact normalized titles score 300. Close titles score 153–165 with one edit per eight characters and a maximum of two. Lyric videos earn 300 extra points and matching artist channels earn 30. Custom channel bonuses apply after filtering. Ties preserve search order. The app checks up to four candidates and requires explicit public availability on inspection. Unknown, unlisted, live and marked cover recordings are rejected. A misleading upload can still pass, and unusual credits or extra title text may prevent a match.
 
-Successful choices use youtube-fallback-bindings-v2.json in the app's local data folder. Older choices are ignored. To reset the choices, close the app and rename that file. Original cached files take priority.
+Successful choices use youtube-fallback-bindings-v3.json (with an extra suffix for custom channel settings) in the app's local data folder. Older choices are ignored. To reset the choices, close the app and rename that file. Original cached files take priority.
 
 ## Windows build
 

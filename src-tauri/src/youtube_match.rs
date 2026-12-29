@@ -231,6 +231,51 @@ impl Search {
     }
 }
 
+const EXACT_TITLE: i32 = 300;
+const LYRIC_BONUS: i32 = 300;
+
+// Compare only the song portion. Do not let long artist names, aliases or
+// presentation tags inflate the similarity of two unrelated short songs.
+fn similar_title(expected: &str, actual: &str) -> Option<i32> {
+    if expected.split_whitespace().count() != actual.split_whitespace().count()
+        || expected
+            .split_whitespace()
+            .any(|w| actual.split_whitespace().all(|v| v != w) && w.chars().count() < 4)
+        || !expected
+            .chars()
+            .filter(|c| c.is_numeric())
+            .eq(actual.chars().filter(|c| c.is_numeric()))
+        || expected.len() > 512
+        || actual.len() > 512
+    {
+        return None;
+    }
+    let a: Vec<_> = expected.chars().filter(|c| !c.is_whitespace()).collect();
+    let b: Vec<_> = actual.chars().filter(|c| !c.is_whitespace()).collect();
+    let len = a.len().max(b.len());
+    if len < 8 || len > 128 || a.len().abs_diff(b.len()) > 2 {
+        return None;
+    }
+    // One edit per eight characters, with two edits maximum.
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(x != y));
+            diagonal = above;
+        }
+    }
+    let distance = row[b.len()];
+    if distance == 0 || distance > 2 || distance * 8 > len {
+        return None;
+    }
+    Some(165 - (distance * 100 / len) as i32)
+}
+
 fn score(
     original: &str,
     artist: &str,
@@ -284,6 +329,15 @@ fn score(
         "lyrics",
         "lyric",
         "歌詞付き",
+        "歌詞動画",
+        "動態歌詞版",
+        "动态歌词版",
+        "歌词版",
+        "歌詞版",
+        "歌词视频",
+        "歌詞影片",
+        "가사 영상",
+        "가사영상",
         "動態歌詞",
         "动态歌词",
         "歌詞",
@@ -341,17 +395,29 @@ fn score(
         let padded = format!(" {t} ");
         let stripped = padded.replace(&format!(" {tag} "), " ");
         if stripped != padded {
-            lyrics |= tag.contains("lyric") || !tag.is_ascii() || matches!(tag, "letra" | "lirik");
+            lyrics |= tag.contains("lyric")
+                || tag.contains("歌詞")
+                || tag.contains("歌词")
+                || tag.contains("가사")
+                || tag.contains("字幕")
+                || matches!(tag, "letra" | "lirik" | "中字");
             t = stripped.trim().to_owned();
         }
     }
     let compact = |s: &str| s.replace(' ', "");
     let credited = compact(&t) == compact(&format!("{artist}{song}"))
         || compact(&t) == compact(&format!("{song}{artist}"));
-    if !credited && !(artist_channel && compact(&t) == compact(&song)) {
-        return None;
-    }
-    Some(100 + 60 * i32::from(lyrics) + 30 * i32::from(artist_channel))
+    let points = if credited || (artist_channel && compact(&t) == compact(&song)) {
+        EXACT_TITLE
+    } else {
+        // For fuzzy matches require a complete artist credit or artist channel.
+        let candidate = t
+            .strip_prefix(&format!("{artist} "))
+            .or_else(|| t.strip_suffix(&format!(" {artist}")))
+            .or_else(|| artist_channel.then_some(t.as_str()))?;
+        similar_title(&song, candidate)?
+    };
+    Some(points + LYRIC_BONUS * i32::from(lyrics) + 30 * i32::from(artist_channel))
 }
 
 pub fn eligible(availability: &str, live: &str, inspected: bool) -> bool {
@@ -379,7 +445,7 @@ mod tests {
             "Yorushika - Yomagai [Kanji/Romaji/Eng Lyrics]",
             "Yorushika (ヨルシカ) - Yomagai (夜紛い) 歌詞",
         ] {
-            assert_eq!(plan.rank(name, "Lyrics Hub", "", ""), Some(160), "{name}");
+            assert_eq!(plan.rank(name, "Lyrics Hub", "", ""), Some(600), "{name}");
         }
         assert_eq!(
             plan.rank("Yorushika - Yomagai cover Lyrics", "X", "", ""),
@@ -419,7 +485,7 @@ mod tests {
                 assert_eq!(lang, l);
                 if s == title { r.into() } else { a.into() }
             });
-            assert_eq!(p.rank(video, "X", "", ""), Some(160));
+            assert_eq!(p.rank(video, "X", "", ""), Some(600));
             let offline = Search::new(title, artist, |_, _| String::new());
             assert!(offline.rank(title, artist, "", "").is_some());
         }
@@ -461,6 +527,34 @@ mod tests {
         let b = rank("A Star - Blue [Lyrics]", "Lyrics Hub").unwrap();
         let c = rank("Blue (Official Audio)", "A Star - Topic").unwrap();
         assert!(a > b && b > c);
+    }
+    #[test]
+    fn title_similarity_and_lyrics_outweigh_channels() {
+        let rank = |s: &str| score("Midnight Stars", "Nova", s, "Words", "", "");
+        let exact = rank("Nova - Midnight Stars (Lyrics)").unwrap();
+        let close = rank("Nova - Midnigt Stars (Lyrics)").unwrap();
+        let audio = score(
+            "Midnight Stars",
+            "Nova",
+            "Midnight Stars (Official Audio)",
+            "Nova",
+            "",
+            "",
+        )
+        .unwrap();
+        assert!(exact > close + 100);
+        assert!(close > audio + 100);
+        assert_eq!(rank("Nova - Midnight Stars (歌词版)"), Some(exact));
+        for title in [
+            "Other - Midnight Stars Lyrics",
+            "Nova - Midnight Stars 2 Lyrics",
+            "Nova - Midnight Stars Live Lyrics",
+            "Nova - Midnigt Stars Cover Lyrics",
+        ] {
+            assert_eq!(rank(title), None);
+        }
+        assert_eq!(similar_title("midnight 1", "midnight 2"), None);
+        assert_eq!(similar_title("blue", "blues"), None);
     }
     #[test]
     fn rejects_covers() {
@@ -505,11 +599,11 @@ mod tests {
     fn multilingual() {
         assert_eq!(
             score("星空", "小雨", "小雨 - 星空【动态歌词】", "频道", "", ""),
-            Some(160)
+            Some(600)
         );
         assert_eq!(
             score("Discover", "X", "X - Discover (Lyrics)", "Z", "", ""),
-            Some(160)
+            Some(600)
         );
     }
 }
