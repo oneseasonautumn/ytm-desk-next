@@ -160,7 +160,13 @@ impl Search {
             }
             names
         };
-        let titles = aliases(title);
+        // The queue can enrich a title after selection. Search each name
+        // separately while retaining the original queue metadata.
+        let pair = title
+            .strip_prefix('(')
+            .and_then(|s| s.split_once(") - "))
+            .filter(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty());
+        let mut titles = aliases(pair.map_or(title, |(first, _)| first));
         let artists = aliases(artist);
         let base = format!("{} {}", titles[0], artists[0]);
         let tag = match lang {
@@ -179,6 +185,13 @@ impl Search {
         }
         if tag != "lyrics" {
             queries.push(format!("{base} lyrics"));
+        }
+        if let Some((_, localized)) = pair {
+            let localized = localized.trim();
+            if !titles.iter().any(|s| words(s) == words(localized)) {
+                titles.push(localized.to_owned());
+                queries.push(format!("{localized} {artist} lyrics"));
+            }
         }
         queries.push(base);
         Self {
@@ -276,16 +289,14 @@ fn similar_title(expected: &str, actual: &str) -> Option<i32> {
     Some(165 - (distance * 100 / len) as i32)
 }
 
-fn score(
-    original: &str,
-    artist: &str,
+pub(crate) fn allowed_version(
     title: &str,
     channel: &str,
     uploader: &str,
     description: &str,
-) -> Option<i32> {
+) -> bool {
     if [title, channel, uploader].iter().any(|s| excluded(s)) {
-        return None;
+        return false;
     }
     let desc = description.to_lowercase();
     if [
@@ -302,6 +313,20 @@ fn score(
     .iter()
     .any(|m| desc.contains(m))
     {
+        return false;
+    }
+    true
+}
+
+fn score(
+    original: &str,
+    artist: &str,
+    title: &str,
+    channel: &str,
+    uploader: &str,
+    description: &str,
+) -> Option<i32> {
+    if !allowed_version(title, channel, uploader, description) {
         return None;
     }
     let song = words(&fold(original));
@@ -430,6 +455,22 @@ mod tests {
     use super::*;
     fn rank(t: &str, c: &str) -> Option<i32> {
         score("Blue", "A Star", t, c, "", "")
+    }
+    #[test]
+    fn enriched_autoplay_title() {
+        let plan = Search::new("(夜紛い) - Night Imitation", "ヨルシカ", |_, _| panic!());
+        assert!(
+            plan.rank("Yorushika - Yomagai Lyrics", "X", "", "")
+                .is_some()
+        );
+        assert!(
+            plan.rank("Night Imitation Lyrics", "Yorushika", "", "")
+                .is_some()
+        );
+        assert!(
+            plan.rank("Night Imitation Cover", "Yorushika", "", "")
+                .is_none()
+        );
     }
     #[test]
     fn yomagai_search() {

@@ -385,6 +385,7 @@ pub(crate) fn prepare_next_audio(
         return None;
     }
 
+    if let Some(disk)=restore_fallback(app,song) {return prepare_file(&disk);}
     let stream = resolved_audio(app, &song.id);
     if let Some(resolved) = &stream {
         if let Ok(session) =
@@ -804,12 +805,20 @@ mod channel_tests {
     }
 }
 
-fn alternative_score(plan: &youtube_match::Search, entry: &Value, inspected: bool) -> Option<i32> {
+fn allowed_metadata(entry: &Value, inspected: bool) -> bool {
     let field = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or("");
     if !youtube_match::eligible(field("availability"), field("live_status"), inspected)
         || entry["is_live"].as_bool() == Some(true)
         || entry["age_limit"].as_u64().unwrap_or(0) >= 18
     {
+        return false;
+    }
+    true
+}
+
+fn alternative_score(plan: &youtube_match::Search, entry: &Value, inspected: bool) -> Option<i32> {
+    let field = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or("");
+    if !allowed_metadata(entry, inspected) {
         return None;
     }
     plan.rank(
@@ -822,11 +831,7 @@ fn alternative_score(plan: &youtube_match::Search, entry: &Value, inspected: boo
 
 // Flat search often omits availability and description. Inspect the actual
 // video without playing it before handing any new ID to the existing player.
-fn inspect_alternative(
-    tools: &std::path::Path,
-    plan: &youtube_match::Search,
-    id: &str,
-) -> Result<(), &'static str> {
+fn inspect_metadata(tools: &std::path::Path, id: &str) -> Result<Value, &'static str> {
     let Some((bin, js)) = resolve_ytdlp_command(tools) else {
         return Err("yt-dlp unavailable");
     };
@@ -869,10 +874,19 @@ fn inspect_alternative(
     if entry["availability"].as_str() != Some("public") {
         return Err("public status not confirmed");
     }
+    Ok(entry)
+}
+
+fn inspect_alternative(
+    tools: &std::path::Path,
+    plan: &youtube_match::Search,
+    id: &str,
+) -> Result<Value, &'static str> {
+    let entry = inspect_metadata(tools, id)?;
     if alternative_score(plan, &entry, true).is_none() {
         return Err("metadata or version mismatch");
     }
-    Ok(())
+    Ok(entry)
 }
 
 fn youtube_alternative_ids(
@@ -976,30 +990,138 @@ fn youtube_binding_file(app: &AppHandle) -> Result<PathBuf, String> {
     )))
 }
 
-fn load_youtube_binding(app: &AppHandle, song_id: &str) -> Option<String> {
-    let contents = std::fs::read_to_string(youtube_binding_file(app).ok()?).ok()?;
-    let bindings: HashMap<String, String> = serde_json::from_str(&contents).ok()?;
-    bindings.get(song_id).filter(|id| valid_id(id)).cloned()
+static REVIEW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static FALLBACK_REVISION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn review_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(youtube_binding_file(app)?.with_file_name("fallback-songs.json"))
 }
 
-fn save_youtube_binding(app: &AppHandle, song_id: &str, video_id: &str) -> Result<(), String> {
-    if !valid_id(song_id) || !valid_id(video_id) {
-        return Err("Invalid YouTube fallback binding".to_owned());
+// Migrate existing ID pairs on first edit. A missing file and a damaged file
+// must not be treated alike: never overwrite unreadable user decisions.
+fn read_reviews(app: &AppHandle) -> Result<Value, String> {
+    match std::fs::read(review_path(app)?) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|v| {
+                if v.is_object() {
+                    Ok(v)
+                } else {
+                    Err("Invalid fallback list".into())
+                }
+            }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut rows = serde_json::json!({});
+            if let Ok(bytes) = std::fs::read(youtube_binding_file(app)?) {
+                let old: HashMap<String, String> =
+                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                for (id, video) in old {
+                    if valid_id(&id) && valid_id(&video) && id != video {
+                        rows[&id] = serde_json::json!({"id":id,"title":id,"detail":"","video":video,"status":"pending"});
+                    }
+                }
+            }
+            Ok(rows)
+        }
+        Err(e) => Err(e.to_string()),
     }
-    let path = youtube_binding_file(app)?;
-    let mut bindings: HashMap<String, String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    bindings.insert(song_id.to_owned(), video_id.to_owned());
-    let json = serde_json::to_vec_pretty(&bindings).map_err(|e| e.to_string())?;
+}
+
+fn update_review(
+    app: &AppHandle,
+    id: &str,
+    change: impl FnOnce(&mut Value) -> Result<(), String>,
+) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err("Invalid original song ID".into());
+    }
+    let _lock = REVIEW_LOCK.lock().map_err(|_| "Fallback list busy")?;
+    let mut rows = read_reviews(app)?;
+    change(&mut rows[id])?;
+    let path = review_path(app)?;
     let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, &path).or_else(|_| {
-        std::fs::copy(&temp, &path).map(|_| ())?;
-        std::fs::remove_file(&temp)
-    }).map_err(|e| e.to_string())?;
+    std::fs::write(&temp, serde_json::to_vec(&rows).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(temp, path).map_err(|e| e.to_string())
+}
+
+fn load_youtube_binding(app: &AppHandle, song_id: &str) -> Option<String> {
+    let rows = read_reviews(app).ok()?;
+    rows[song_id]["video"]
+        .as_str()
+        .filter(|id| valid_id(id) && *id != song_id)
+        .map(str::to_owned)
+}
+
+fn remember_request(app: &AppHandle, song: &Song) -> Result<(), String> {
+    update_review(app, &song.id, |row| {
+        row["id"] = Value::String(song.id.clone());
+        row["title"] = Value::String(song.title.clone());
+        row["detail"] = Value::String(song.detail.clone());
+        if row["status"].is_null() {
+            row["status"] = Value::String("unmatched".into());
+        }
+        Ok(())
+    })
+}
+
+fn rejected(row: &Value, id: &str) -> bool {
+    row["rejected"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
+}
+
+fn set_match(row: &mut Value, id: &str, metadata: &Value, status: &str) {
+    row["video"] = Value::String(id.into());
+    row["videoTitle"] = metadata["title"].clone();
+    row["channel"] = metadata["channel"]
+        .as_str()
+        .map(|v| Value::String(v.to_owned()))
+        .unwrap_or_else(|| metadata["uploader"].clone());
+    row["status"] = Value::String(status.into());
+}
+
+fn decide(row: &mut Value, video: &str, action: &str) -> Result<(), String> {
+    if !valid_id(video) || row["video"].as_str() != Some(video) {
+        return Err("Match changed. Refresh the list.".into());
+    }
+    match action {
+        "confirm" => row["status"] = Value::String("confirmed".into()),
+        "reject" => {
+            let mut ids = row["rejected"].as_array().cloned().unwrap_or_default();
+            if !rejected(row, video) {
+                ids.push(Value::String(video.into()));
+            }
+            row["rejected"] = Value::Array(ids);
+            set_match(row, "", &Value::Null, "unmatched");
+        }
+        _ => return Err("Unknown fallback action".into()),
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    #[test]
+    fn approval_rejection_and_stale_responses() {
+        let mut row = serde_json::json!({});
+        set_match(
+            &mut row,
+            "video000001",
+            &serde_json::json!({"title":"First"}),
+            "pending",
+        );
+        decide(&mut row, "video000001", "confirm").unwrap();
+        assert_eq!(row["status"], "confirmed");
+        decide(&mut row, "video000001", "reject").unwrap();
+        assert!(rejected(&row, "video000001"));
+        assert_eq!(row["video"], "");
+        set_match(&mut row, "video000002", &Value::Null, "manual");
+        assert!(decide(&mut row, "video000001", "confirm").is_err());
+        assert_eq!(row["video"], "video000002");
+    }
 }
 
 pub(crate) fn download_youtube_alternative(
@@ -1014,13 +1136,32 @@ pub(crate) fn download_youtube_alternative(
 
     // Autoplay can reach the same song while its background search is still
     // running. Use a distinct key so preparing the actual video cannot deadlock.
-    let selection = cache.pending.lock().map_err(|_| "Fallback cache unavailable")?
-        .entry(format!("fallback:{}", song.id)).or_default().clone();
-    let _guard = selection.lock().map_err(|_| "Fallback selection unavailable")?;
+    let selection = cache
+        .pending
+        .lock()
+        .map_err(|_| "Fallback cache unavailable")?
+        .entry(format!("fallback:{}", song.id))
+        .or_default()
+        .clone();
+    let _guard = selection
+        .lock()
+        .map_err(|_| "Fallback selection unavailable")?;
     if let Some(path) = cached_alternative(app, song) {
         return Ok(path);
     }
 
+    remember_request(app, song)?;
+    let rows = read_reviews(app)?;
+    let row = &rows[&song.id];
+    let saved = load_youtube_binding(app, &song.id);
+    if let Some(id) = saved.as_deref() {
+        if let Ok(path) = prepare_song(&cache, tools.clone(), id, None) {
+            return Ok(path);
+        }
+        if matches!(row["status"].as_str(), Some("manual" | "confirmed")) {
+            return Err("Saved video unavailable. Replace it in Fallback Songs.".into());
+        }
+    }
     let artist = youtube_match::artist(&song.detail);
     if artist.is_empty() || song.title.trim().is_empty() {
         return Err("Cannot confidently match a song without its title and artist".into());
@@ -1032,20 +1173,37 @@ pub(crate) fn download_youtube_alternative(
     );
     let candidates = youtube_alternative_ids(app, song, &plan)?;
     let mut failures = Vec::new();
-    for alternative_id in candidates.into_iter().take(4) {
-        if let Err(reason) = inspect_alternative(&tools, &plan, &alternative_id) {
-            failures.push(format!("{alternative_id}: {reason}"));
-            continue;
-        }
+    for alternative_id in candidates
+        .into_iter()
+        .filter(|id| !rejected(row, id) && saved.as_ref() != Some(id))
+        .take(4)
+    {
+        let entry = match inspect_alternative(&tools, &plan, &alternative_id) {
+            Ok(entry) => entry,
+            Err(reason) => {
+                failures.push(format!("{alternative_id}: {reason}"));
+                continue;
+            }
+        };
         match prepare_song(&cache, tools.clone(), &alternative_id, None) {
             Ok(path) => {
-                // Saving is best-effort; a successful playback should not fail because
-                // the app-data directory cannot be written.
-                let _ = save_youtube_binding(app, &song.id, &alternative_id);
+                update_review(app, &song.id, |current| {
+                    if rejected(current, &alternative_id)
+                        || current["video"] != row["video"]
+                        || current["status"] != row["status"]
+                    {
+                        return Err("Fallback changed during search. Retry playback.".into());
+                    }
+                    set_match(current, &alternative_id, &entry, "pending");
+                    Ok(())
+                })?;
                 return Ok(path);
             }
             Err(error) => failures.push(format!("{alternative_id}: {error}")),
         }
+    }
+    if failures.is_empty() {
+        return Err("No remaining matches. Add a video in Fallback Songs.".into());
     }
     Err(format!(
         "All matching public YouTube alternatives failed: {}",
@@ -1069,6 +1227,21 @@ pub(crate) fn cached_alternative(app: &AppHandle, song: &Song) -> Option<PathBuf
         .map(|_| path)
 }
 
+// Reuse an accepted source after cache eviction. Keep its ID separate from the queue.
+pub(crate) fn restore_fallback(app: &AppHandle, song: &Song) -> Option<PathBuf> {
+    let id = load_youtube_binding(app, &song.id)?;
+    if crate::desktop_settings::is_offline_mode(app) {
+        return cached_alternative(app, song);
+    }
+    prepare_song(
+        &app.state::<OnlineCache>(),
+        audio_tools(app).ok()?,
+        &id,
+        None,
+    )
+    .ok()
+}
+
 pub(crate) fn download_with_youtube_fallback(
     app: &AppHandle,
     song: &Song,
@@ -1081,6 +1254,59 @@ pub(crate) fn download_with_youtube_fallback(
             format!("{original_error} · YouTube fallback failed: {fallback_error}")
         }),
     }
+}
+
+#[tauri::command]
+pub(crate) async fn fallback_songs(
+    app: AppHandle,
+    action: String,
+    song: Option<Song>,
+    video: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if action == "list" {
+            return read_reviews(&app);
+        }
+        let song = song.ok_or("Choose a song")?;
+        check_song(&song)?;
+        let video = video.unwrap_or_default();
+        if !valid_id(&video) || video == song.id {
+            return Err("Choose a different YouTube video".into());
+        }
+        if action == "manual" {
+            if crate::desktop_settings::is_offline_mode(&app) {
+                return Err("Go online to verify this video".into());
+            }
+            let entry = inspect_metadata(&audio_tools(&app)?, &video)?;
+            if entry["title"].as_str().unwrap_or("").is_empty()
+                || !allowed_metadata(&entry, true)
+                || !youtube_match::allowed_version(
+                    entry["title"].as_str().unwrap_or(""),
+                    entry["channel"].as_str().unwrap_or(""),
+                    entry["uploader"].as_str().unwrap_or(""),
+                    entry["description"].as_str().unwrap_or(""),
+                )
+            {
+                return Err("Choose a public, non-cover recording".into());
+            }
+            update_review(&app, &song.id, |row| {
+                row["id"] = Value::String(song.id.clone());
+                row["title"] = Value::String(song.title.clone());
+                row["detail"] = Value::String(song.detail.clone());
+                if let Some(ids) = row["rejected"].as_array_mut() {
+                    ids.retain(|v| v.as_str() != Some(video.as_str()));
+                }
+                set_match(row, &video, &entry, "manual");
+                Ok(())
+            })?;
+        } else {
+            update_review(&app, &song.id, |row| decide(row, &video, &action))?;
+        }
+        FALLBACK_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        read_reviews(&app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1771,6 +1997,7 @@ fn prepare_playback(
     if crate::desktop_settings::is_offline_mode(app) {
         return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
     }
+    if restore_fallback(app,song).is_some(){return Ok(None);}
     let helper = audio_host(app);
     let mpv = preferred_mpv(app);
     let stream = resolved_audio(app, id);

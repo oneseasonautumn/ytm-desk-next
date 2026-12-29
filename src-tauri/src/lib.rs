@@ -83,6 +83,13 @@ async fn control_playback(
     playback.request(command).await
 }
 
+// Only open this fork's workflow. Official installers replace the custom player.
+#[tauri::command]
+fn open_fallback_builds() -> Result<(), String> {
+    open::that("https://github.com/oneseasonautumn/ytm-desk-next/actions/workflows/fallback-update.yml")
+        .map_err(|e| e.to_string())
+}
+
 pub fn run() {
     let _instance_guard = match single_instance::acquire_or_focus() {
         Some(guard) => guard,
@@ -306,7 +313,7 @@ pub fn run() {
                 settings_tools::export_lrc,
                 settings_tools::save_diagnostics_report,
                 settings_tools::check_app_update,
-                settings_tools::download_and_install_update,
+                open_fallback_builds,
                 settings_tools::autoeq_search,
                 settings_tools::autoeq_fetch,
                 karaoke::karaoke_status,
@@ -351,6 +358,7 @@ pub fn run() {
                 listen_together::lt_reject_suggestion,
                 listen_together::lt_request_sync,
                 listen_together::lt_set_options,
+                catalog::fallback_songs,
                 catalog::youtube_channel_weights,
                 catalog::play_online_song,
                 catalog::queue_collection,

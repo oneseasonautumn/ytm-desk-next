@@ -1,4 +1,6 @@
 <script lang="ts">
+  import FallbackSongs from './FallbackSongs.svelte';
+  let fallbackPanel = $state<ReturnType<typeof FallbackSongs>>();
   import Artwork from '../Artwork.svelte';
   import SmoothBackdrop from '../SmoothBackdrop.svelte';
   import TrackJump from './TrackJump.svelte';
@@ -949,9 +951,7 @@
   async function checkAppUpdateSilently(ignoreSkip = false) {
     if (!isTauri()) return;
     try {
-      let includePrerelease = false;
-      try { includePrerelease = localStorage.getItem('ytm-include-prerelease-updates') === '1'; } catch {}
-      const res = await invoke<UpdateBannerInfo>('check_app_update', { includePrerelease });
+      const res = await invoke<UpdateBannerInfo>('check_app_update', { includePrerelease: false });
       if (!res?.hasUpdate || !res.latestVersion) return;
       if (!ignoreSkip) {
         let skipped = '';
@@ -963,17 +963,11 @@
   }
 
   async function installAvailableUpdate() {
-    const info = availableUpdate;
-    if (!info || updateInstalling) return;
-    if (!info.downloadUrl) {
-      if (info.releaseUrl) void invoke('open_external_url', { url: info.releaseUrl }).catch(() => {});
-      availableUpdate = null;
-      return;
-    }
+    if (!availableUpdate || updateInstalling) return;
     updateInstalling = true;
     try {
-      const msg = await invoke<string>('download_and_install_update', { url: info.downloadUrl });
-      showToast(msg);
+      await invoke('open_fallback_builds');
+      availableUpdate = null;
     } catch (reason) {
       showToast(String(reason));
     } finally {
@@ -5422,6 +5416,9 @@
     </div>
   </section>
 
+  {#if isTauri() && !miniMode}
+    <FallbackSongs bind:this={fallbackPanel} current={playback.currentSong} queue={playback.queueSongs} playing={playback.playing}/>
+  {/if}
   {#if notice}
     <div class="notice" role="alert"><span>{notice}</span><button class="icon" aria-label="关闭提示" onclick={() => { error = ''; dismissedPlaybackError = playback.error; }}><X size={17}/></button></div>
   {/if}
@@ -5609,18 +5606,11 @@
         <span class="update-banner-ver">v{availableUpdate.currentVersion} → v{availableUpdate.latestVersion}</span>
         <button class="icon" aria-label={t('稍后')} disabled={updateInstalling} onclick={() => (availableUpdate = null)}><X size={15}/></button>
       </div>
-      {#if availableUpdate.notes}
-        <p class="update-banner-notes">{availableUpdate.notes}</p>
-      {/if}
+      <p class="update-banner-notes">{t('请从自己的 GitHub Actions 下载保留备用播放功能的安装包。官方安装包会覆盖此功能。')}</p>
       <div class="update-banner-actions">
         <button class="pill primary" disabled={updateInstalling} onclick={() => void installAvailableUpdate()}>
-          {updateInstalling ? t('正在下载安装…') : t('立即下载更新')}
+          {t('打开自定义版本')}
         </button>
-        {#if availableUpdate.releaseUrl}
-          <button class="pill" disabled={updateInstalling} onclick={() => {
-            if (availableUpdate?.releaseUrl) void invoke('open_external_url', { url: availableUpdate.releaseUrl }).catch(() => {});
-          }}>{t('查看详情')}</button>
-        {/if}
         <button class="pill" disabled={updateInstalling} onclick={skipAvailableUpdate}>{t('跳过此版本')}</button>
       </div>
     </div>
@@ -5895,6 +5885,11 @@
           zoom={desktop?.preferences.zoom??100} changeZoom={zoom=>updateDesktop({zoom})} customIcon={desktop?.customIcon??false}
           changeIcon={chooseIcon} desktopBusy={desktopBusy||!desktop} {localFonts} {importFonts} {deleteFont} item={playback.currentSong ?? selected} wallpaperReady={!!wallpaper}/>
       {:else if tab === 'playback'}
+        {#if fallbackPanel}
+          <button class="setting-row" onclick={() => fallbackPanel?.show()}>
+            <span><strong>Fallback Songs · 备用歌曲</strong><small>Review matches or assign a YouTube video</small></span><ChevronRight size={19}/>
+          </button>
+        {/if}
         <PlaybackSettings
           {audioEngine}
           {engineBusy}

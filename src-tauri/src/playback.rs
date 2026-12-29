@@ -465,6 +465,7 @@ impl Playback {
 
 #[derive(Default)]
 struct Lookahead {
+    revision: u64,
     path: Option<PathBuf>,
     attempted: bool,
     pending: Option<(PathBuf, mpsc::Receiver<Option<NativeSession>>)>,
@@ -473,6 +474,13 @@ struct Lookahead {
 
 impl Lookahead {
     fn poll(&mut self) {
+        let revision = crate::catalog::FALLBACK_REVISION.load(std::sync::atomic::Ordering::Acquire);
+        if revision != self.revision {
+            self.revision = revision;
+            self.ready = None;
+            self.pending = None;
+            self.attempted = false;
+        }
         if let Some((path, receiver)) = &self.pending {
             match receiver.try_recv() {
                 Ok(session) => {
@@ -498,6 +506,7 @@ impl Lookahead {
     fn target(&mut self, path: Option<PathBuf>) {
         if self.path != path {
             self.path = path;
+            self.pending = None;
             self.attempted = false;
             self.ready = None;
         }
@@ -932,6 +941,9 @@ impl Player {
             if crate::desktop_settings::is_offline_mode(&app) {
                 return Err("离线模式下仅可播放已下载或已缓存的本地歌曲".into());
             }
+            if let Some(disk) = crate::catalog::restore_fallback(&app, &song) {
+                return self.open_disk_path(&disk, position, mpv.as_deref(), helper.as_deref());
+            }
             let stream = crate::catalog::resolved_audio(&app, &song.id);
             if allow_stream && (mpv.is_some() || helper.is_some()) {
                 if let Some(resolved) = &stream {
@@ -1178,7 +1190,18 @@ impl Player {
         }
 
         if let Some(session) = self.native.as_mut() {
-            match session.status() {
+            let previous_position = session.position;
+            let status = session.status();
+            let network = self.transport.ends_with("-stream") || self.transport == "libmpv-hls";
+            // An unavailable stream can send End instead of Error before its
+            // first audio frame. Retry this queue item once on a file backend.
+            let status = match status {
+                NativeStatus::Ended if network && previous_position < 0.25 && session.position < 0.25
+                    && session.length.is_none_or(|seconds| seconds > 1.0) =>
+                    NativeStatus::Failed("Stream ended before playback started".into()),
+                other => other,
+            };
+            match status {
                 NativeStatus::Active => return,
                 NativeStatus::Ended => {
                     self.native = None;
@@ -1189,13 +1212,16 @@ impl Player {
                     }
                     let position = session.position;
                     let was_paused = session.paused;
-                    let was_stream = matches!(self.transport, "windows-stream" | "libmpv-stream");
+                    let was_stream = network;
                     self.native = None;
                     let Some(path) = self.index.and_then(|index| self.queue.get(index)).cloned()
                     else {
                         self.error = Some(native_error);
                         return;
                     };
+                    if was_stream && let (Some(app), Some(song)) = (self.app.as_ref(), self.online.get(&path)) {
+                        crate::catalog::clear_resolved_audio(app, &song.id);
+                    }
                     self.error = self
                         .open_track(&path, position, was_stream, false)
                         .err()
