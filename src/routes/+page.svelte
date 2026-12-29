@@ -5416,11 +5416,11 @@
     </div>
   </section>
 
-  {#if isTauri() && !miniMode}
-    <FallbackSongs bind:this={fallbackPanel} current={playback.currentSong} queue={playback.queueSongs} playing={playback.playing}/>
+  {#if isTauri()}
+    <FallbackSongs failures={[error, playback.error]} mini={miniMode} bind:this={fallbackPanel} current={playback.currentSong} queue={playback.queueSongs} playing={playback.playing}/>
   {/if}
   {#if notice}
-    <div class="notice" role="alert"><span>{notice}</span><button class="icon" aria-label="关闭提示" onclick={() => { error = ''; dismissedPlaybackError = playback.error; }}><X size={17}/></button></div>
+    <div class="notice" role="alert"><span>{notice.replace(/ \[manual-fallback:[\w-]{11}:\d+\]$/, '')}</span><button class="icon" aria-label="关闭提示" onclick={() => { error = ''; dismissedPlaybackError = playback.error; }}><X size={17}/></button></div>
   {/if}
   {#if remoteContinuity && !remoteStatus?.connectedHost}
     <div class="transfer-status" role="status">

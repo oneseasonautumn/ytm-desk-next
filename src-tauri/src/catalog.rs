@@ -1131,9 +1131,17 @@ pub(crate) fn download_youtube_alternative(
     if crate::desktop_settings::is_offline_mode(app) {
         return Err("Offline mode cannot search for a new YouTube alternative".to_owned());
     }
-    let cache = app.state::<OnlineCache>();
-    let tools = audio_tools(app)?;
+    // Carry the actual failed song through both command errors and autoplay
+    // snapshots. Lookahead discards errors, so prefetch cannot open a dialog.
+    static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    find_alternative(app, song).map_err(|reason| {
+        let attempt = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{reason} [manual-fallback:{}:{attempt}]", song.id)
+    })
+}
 
+fn find_alternative(app: &AppHandle, song: &Song) -> Result<PathBuf, String> {
+    let cache = app.state::<OnlineCache>();
     // Autoplay can reach the same song while its background search is still
     // running. Use a distinct key so preparing the actual video cannot deadlock.
     let selection = cache
@@ -1151,6 +1159,7 @@ pub(crate) fn download_youtube_alternative(
     }
 
     remember_request(app, song)?;
+    let tools = audio_tools(app)?;
     let rows = read_reviews(app)?;
     let row = &rows[&song.id];
     let saved = load_youtube_binding(app, &song.id);
